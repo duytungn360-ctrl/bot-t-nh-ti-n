@@ -1,0 +1,17 @@
+{
+  "name": "zalo-bill-splitter",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Bot tính tiền nhóm Zalo tự động đọc ảnh bill chuyển khoản bằng Gemini AI kèm Web Dashboard",
+  "scripts": {
+    "dev": "concurrently -n SERVER,WEB -c cyan,green \"npm --prefix server run dev\" \"npm --prefix web run dev\"",
+    "dev:server": "npm --prefix server run dev",
+    "dev:web": "npm --prefix web run dev",
+    "build": "npm --prefix server run build && npm --prefix web run build",
+    "start": "concurrently -n SERVER,WEB -c cyan,green \"npm --prefix server run start\" \"npm --prefix web run start\"",
+    "test": "npm --prefix server run test"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

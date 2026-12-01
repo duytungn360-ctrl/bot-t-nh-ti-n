@@ -1,0 +1,964 @@
+/*
+ * ZaloKC Secure Content Script for https://www.bigo.tv/static-fed/reseller/*
+ * Strictly READ-ONLY verification on #/withdrawOrderList:
+ *  - NEVER clicks approve, pay, reject, or any financial action buttons on bigo.tv!
+ *  - Cross-verifies customer bean withdrawal receipts (Bigo ID + exact USD/Beans + Order Time).
+ *  - Communicates ONLY with local 127.0.0.1:4000 via background.js with 256-bit X-Bridge-Token.
+ */
+
+(() => {
+  const SCRIPT_VERSION = "2.8.10";
+  const pageLoadedAtMs = Date.now();
+  if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
+  if (typeof window.__zaloKcBigoCleanup === "function") {
+    try {
+      window.__zaloKcBigoCleanup();
+    } catch {
+      // ignore
+    }
+  }
+  const stale = document.getElementById("zalokc-bigo-root");
+  if (stale) stale.remove();
+  window.__zaloKcBigoVersion = SCRIPT_VERSION;
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function sendBg(msg) {
+    return new Promise((resolve) => {
+      chrome.runtime.sendMessage(msg, (res) => {
+        if (chrome.runtime.lastError) {
+          resolve({ ok: false, error: chrome.runtime.lastError.message });
+          return;
+        }
+        resolve(res || { ok: false, error: "No response" });
+      });
+    });
+  }
+
+  function callApi(path, method = "GET", body = null) {
+    return sendBg({ type: "BRIDGE_API", path, method, body });
+  }
+
+  async function callApiWithRetry(path, method = "POST", body = null) {
+    const delays = [0, 300, 700, 1500, 2500, 4000];
+    let lastRes = { ok: false, error: "No response" };
+    for (let i = 0; i < delays.length; i++) {
+      if (delays[i] > 0) await sleep(delays[i]);
+      lastRes = await callApi(path, method, body);
+      if (lastRes.ok) return lastRes;
+    }
+    return lastRes;
+  }
+
+  function normalizeId(str) {
+    return String(str || "")
+      .replace(/^bigo\s*id\s*/i, "")
+      .replace(/\s+/g, "")
+      .trim()
+      .toLowerCase();
+  }
+
+  function parseUsd(raw) {
+    const cleaned = String(raw || "")
+      .replace(/[\$＄,\s]/g, "")
+      .replace(/[^\d.]/g, "");
+    const n = Number(cleaned);
+    return Number.isFinite(n) && n > 0 ? Number(n.toFixed(2)) : 0;
+  }
+
+  async function waitForCondition(predicate, timeoutMs = 4000, intervalMs = 80) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (predicate()) return true;
+      await sleep(intervalMs);
+    }
+    return Boolean(predicate());
+  }
+
+  // ==================== COMPACT FLOATING WIDGET ====================
+
+  let connected = false;
+  let collapsed = true;
+  let statusText = "Đang kết nối ZaloKC Bot (Rút đậu Bigo)...";
+  let statusTone = "neutral";
+  let verifyInFlight = false;
+  const orderQueue = [];
+  const handledOrderIds = new Map(); // orderId -> addedAtMs (auto-recovers if stuck >3m!)
+
+  const host = document.createElement("div");
+  host.id = "zalokc-bigo-root";
+  host.style.cssText =
+    "position:fixed;right:16px;bottom:16px;z-index:2147483000;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;";
+  const shadow = host.attachShadow({ mode: "open" });
+
+  shadow.innerHTML = `
+    <style>
+      .pill {
+        background: #0f172a; color: #fff; border: 1px solid #334155; border-radius: 999px;
+        padding: 8px 14px; font-weight: 700; font-size: 12px; display: flex; align-items: center;
+        gap: 8px; cursor: pointer; box-shadow: 0 10px 25px rgba(15,23,42,0.28);
+      }
+      .card {
+        width: 320px; background: #fff; border: 1px solid #cbd5e1; border-radius: 14px;
+        box-shadow: 0 16px 36px rgba(15,23,42,0.22); overflow: hidden; color: #0f172a; font-size: 12px;
+      }
+      .hdr {
+        background: #0f172a; color: #fff; padding: 9px 12px; display: flex;
+        align-items: center; justify-content: space-between; gap: 8px; font-weight: 700;
+      }
+      .hdr-left { display: flex; align-items: center; gap: 8px; }
+      .dot { width: 9px; height: 9px; border-radius: 999px; background: #94a3b8; }
+      .dot.ok { background: #10b981; box-shadow: 0 0 0 3px rgba(16,185,129,0.25); }
+      .dot.err { background: #ef4444; }
+      .btn-mini {
+        background: rgba(255,255,255,0.16); color: #fff; border: none; border-radius: 7px;
+        padding: 3px 8px; cursor: pointer; font-size: 11px; font-weight: 600;
+      }
+      .body { padding: 10px 12px; }
+      .status {
+        border-radius: 9px; padding: 8px 10px; font-size: 11.5px; line-height: 1.4;
+        background: #f1f5f9; color: #334155;
+      }
+      .status.ok { background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
+      .status.warn { background: #fffbeb; color: #92400e; border: 1px solid #fde68a; }
+      .status.err { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }
+    </style>
+    <div id="mount"></div>
+  `;
+  document.documentElement.appendChild(host);
+
+  function setStatus(msg, tone = "neutral") {
+    statusText = msg;
+    statusTone = tone;
+    render();
+  }
+
+  function render() {
+    const mount = shadow.getElementById("mount");
+    if (!mount) return;
+    if (collapsed) {
+      mount.innerHTML = `
+        <button class="pill" id="btn-open">
+          <span class="dot ${connected ? "ok" : "err"}"></span>
+          <span>ZaloKC ↔ Bigo v${SCRIPT_VERSION}</span>
+        </button>
+      `;
+      shadow.getElementById("btn-open")?.addEventListener("click", () => {
+        collapsed = false;
+        render();
+      });
+      return;
+    }
+
+    mount.innerHTML = `
+      <div class="card">
+        <div class="hdr">
+          <div class="hdr-left">
+            <span class="dot ${connected ? "ok" : "err"}"></span>
+            <span>ZaloKC ↔ bigo.tv <small style="opacity:.7">v${SCRIPT_VERSION}</small></span>
+          </div>
+          <button class="btn-mini" id="btn-close">Thu gọn</button>
+        </div>
+        <div class="body">
+          <div class="status ${statusTone}">${statusText}</div>
+          <div style="font-size:10.5px;color:#64748b;margin-top:8px;text-align:center">
+            🔎 Chỉ đọc đối chiếu đơn rút đậu trên #/withdrawOrderList (không bấm duyệt)
+          </div>
+        </div>
+      </div>
+    `;
+    shadow.getElementById("btn-close")?.addEventListener("click", () => {
+      collapsed = true;
+      render();
+    });
+  }
+
+  // ==================== READ-ONLY CARD PARSER (#/withdrawOrderList) ====================
+
+  function parseWithdrawCards() {
+    const items = Array.from(
+      document.querySelectorAll("section#reseller_router_view ul.order-list > li, ul.order-list > li")
+    );
+    const out = [];
+    for (const li of items) {
+      const idEl = li.querySelector(".details.line-2 p.id");
+      const amountEl = li.querySelector(".details.line-2 p.amount");
+      const beansEl = li.querySelector(".details.line-1 p.bean");
+      const nameEl = li.querySelector(".details.line-1 .name-row p.name");
+      const timeEl = li.querySelector(".footer-box span.time");
+      const statusEl = li.querySelector(".footer-box a.action-btn");
+
+      const rawIdText = (idEl?.textContent || "").trim();
+      const bigoId = rawIdText.replace(/^bigo\s*id\s*/i, "").trim();
+      const usdAmount = parseUsd(amountEl?.textContent || "");
+      const beansAmount = Number(String(beansEl?.textContent || "").replace(/[^\d]/g, "")) || 0;
+      const nickname = (nameEl?.textContent || "").replace(/\s+/g, " ").trim();
+      const orderTime = (timeEl?.textContent || "").replace(/\s+/g, " ").trim();
+      const portalStatus = (statusEl?.textContent || "").replace(/\s+/g, " ").trim();
+
+      if (!bigoId || usdAmount <= 0) continue;
+      out.push({
+        cardEl: li,
+        bigoId,
+        bigoIdNorm: normalizeId(bigoId),
+        usdAmount,
+        beansAmount,
+        nickname,
+        orderTime,
+        portalStatus,
+      });
+    }
+    return out;
+  }
+
+  function ocrConfusableSkeleton(str) {
+    return normalizeId(str)
+      .replace(/0/g, "o")
+      .replace(/[il1]/g, "l")
+      .replace(/5/g, "s")
+      .replace(/8/g, "b")
+      .replace(/2/g, "z");
+  }
+
+  function pickBestTimeMatch(matches, targetTime) {
+    if (matches.length === 0) return null;
+    if (matches.length === 1) return matches[0];
+    if (targetTime) {
+      const exactTime = matches.find((m) => m.orderTime === targetTime);
+      if (exactTime) return exactTime;
+      const prefix = targetTime.slice(0, 16);
+      const nearTime = matches.find((m) => m.orderTime.startsWith(prefix));
+      if (nearTime) return nearTime;
+    }
+    return matches[0];
+  }
+
+  function findMatchingCard(cards, order) {
+    const targetIdNorm = normalizeId(order.bigoId);
+    const targetUsd = Number(order.usdAmount);
+    const targetBeans = Number(order.beansAmount || 0);
+    const targetTime = String(order.orderTime || "").trim();
+
+    // Tier 1: Strict exact match (Bigo ID + exact USD + exact beans if present)
+    const exactMatches = cards.filter((c) => {
+      if (c.bigoIdNorm !== targetIdNorm) return false;
+      if (Math.abs(c.usdAmount - targetUsd) >= 0.01) return false;
+      if (targetBeans > 0 && c.beansAmount > 0 && c.beansAmount !== targetBeans) return false;
+      return true;
+    });
+    if (exactMatches.length > 0) {
+      return pickBestTimeMatch(exactMatches, targetTime);
+    }
+
+    // Tier 2: Blurry beans digit typo recovery ONLY (exact Bigo ID + exact USD + exact orderTime OR standard 210 beans/USD)
+    const expectedBeans = Math.round(targetUsd * 210);
+    const beansTypoMatches = cards.filter((c) => {
+      if (c.bigoIdNorm !== targetIdNorm) return false;
+      if (Math.abs(c.usdAmount - targetUsd) >= 0.01) return false;
+      if (targetTime && c.orderTime === targetTime) return true;
+      return c.beansAmount === expectedBeans;
+    });
+    if (beansTypoMatches.length === 1) {
+      return beansTypoMatches[0];
+    }
+    if (beansTypoMatches.length > 1 && targetTime) {
+      const exactTimeHit = beansTypoMatches.find((m) => m.orderTime === targetTime);
+      if (exactTimeHit) return exactTimeHit;
+    }
+
+    // Tier 3: Ultra-safe blurry 1-char confusable Bigo ID recovery (0<->O, 1<->l<->I, 5<->S, 8<->B, 2<->Z)
+    // Requires ALL 4 strict invariants: exact USD + exact orderTime to the second + identical confusable skeleton + UNIQUE single card!
+    if (targetTime.length >= 19 && targetIdNorm.length >= 3) {
+      const targetSkel = ocrConfusableSkeleton(targetIdNorm);
+      const fuzzyMatches = cards.filter((c) => {
+        if (Math.abs(c.usdAmount - targetUsd) >= 0.01) return false;
+        if (c.orderTime !== targetTime) return false;
+        if (c.bigoIdNorm.length !== targetIdNorm.length) return false;
+        return ocrConfusableSkeleton(c.bigoIdNorm) === targetSkel;
+      });
+      if (fuzzyMatches.length === 1) {
+        return fuzzyMatches[0];
+      }
+    }
+
+    return null;
+  }
+
+  function parsePortalDateMs(rawTime) {
+    const clean = String(rawTime || "").trim();
+    if (!clean) return null;
+    // Matches "2026-11-28 12:51:22" or "2026/11/28 12:51:22"
+    const m = clean.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?/);
+    if (!m) return null;
+    const ms = new Date(
+      Number(m[1]),
+      Number(m[2]) - 1,
+      Number(m[3]),
+      Number(m[4]),
+      Number(m[5]),
+      Number(m[6] || 0)
+    ).getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  function isBigoListLoading() {
+    const bodyText = (document.querySelector("section#reseller_router_view")?.textContent || "").toLowerCase();
+    return Boolean(
+      document.querySelector(".van-loading, .mint-spinner, .loading-more, [class*='loading']") &&
+        (bodyText.includes("đang tải") || bodyText.includes("loading"))
+    );
+  }
+
+  function parsePortalFilterDateMs(rawDate, endOfDay = false) {
+    const m = String(rawDate || "")
+      .trim()
+      .match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})$/);
+    if (!m) return null;
+    const ms = new Date(
+      Number(m[1]),
+      Number(m[2]) - 1,
+      Number(m[3]),
+      endOfDay ? 23 : 0,
+      endOfDay ? 59 : 0,
+      endOfDay ? 59 : 0
+    ).getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  function readPortalDateRange() {
+    const spans = Array.from(document.querySelectorAll("header.select-date .date-picker span.date"));
+    if (spans.length >= 2) {
+      const startText = (spans[0].textContent || "").trim();
+      const endText = (spans[1].textContent || "").trim();
+      if (startText && endText) {
+        return {
+          text: `${startText} ~ ${endText}`,
+          startMs: parsePortalFilterDateMs(startText, false),
+          endMs: parsePortalFilterDateMs(endText, true),
+        };
+      }
+    }
+    const raw = (document.querySelector("header.select-date .date-picker")?.textContent || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    return { text: raw, startMs: null, endMs: null };
+  }
+
+  function getCurrentScrollY() {
+    return Math.max(
+      window.scrollY || 0,
+      window.pageYOffset || 0,
+      document.scrollingElement?.scrollTop || 0,
+      document.documentElement?.scrollTop || 0,
+      document.body?.scrollTop || 0
+    );
+  }
+
+  function computeTrueScrollBottom() {
+    const scroller = document.scrollingElement || document.documentElement || document.body;
+    const docEl = document.documentElement;
+    const body = document.body;
+    const curY = getCurrentScrollY();
+    const routerView = document.querySelector("section#reseller_router_view");
+    const listEl =
+      document.querySelector("section#reseller_router_view ul.scroll-view.order-list") ||
+      document.querySelector("ul.order-list");
+    const routerBottom = routerView ? Math.ceil(routerView.getBoundingClientRect().bottom + curY) : 0;
+    const listBottom = listEl ? Math.ceil(listEl.getBoundingClientRect().bottom + curY) : 0;
+    return Math.max(
+      scroller?.scrollHeight || 0,
+      docEl?.scrollHeight || 0,
+      body?.scrollHeight || 0,
+      routerBottom,
+      listBottom
+    );
+  }
+
+  function scrollToPosition(targetY) {
+    const y = Math.max(0, Math.round(targetY));
+    const scroller = document.scrollingElement || document.documentElement || document.body;
+    if (scroller) scroller.scrollTop = y;
+    if (document.documentElement) document.documentElement.scrollTop = y;
+    if (document.body) document.body.scrollTop = y;
+    try {
+      window.scrollTo({ top: y, left: 0, behavior: "instant" });
+    } catch {
+      window.scrollTo(0, y);
+    }
+  }
+
+  function scrollScrollableAncestorsToBottom() {
+    const listEl =
+      document.querySelector("section#reseller_router_view ul.scroll-view.order-list") ||
+      document.querySelector("ul.order-list");
+    let el = listEl;
+    while (el && el !== document.documentElement) {
+      try {
+        const cs = window.getComputedStyle(el);
+        const oy = cs?.overflowY || "";
+        if (
+          (oy === "auto" || oy === "scroll" || oy === "overlay") &&
+          el.scrollHeight > el.clientHeight + 8
+        ) {
+          el.scrollTop = el.scrollHeight;
+          el.dispatchEvent(new Event("scroll", { bubbles: true }));
+        }
+      } catch {
+        // ignore
+      }
+      el = el.parentElement;
+    }
+  }
+
+  function dispatchScrollSignals() {
+    const scroller = document.scrollingElement || document.documentElement;
+    const listEl =
+      document.querySelector("section#reseller_router_view ul.scroll-view.order-list") ||
+      document.querySelector("ul.order-list");
+    window.dispatchEvent(new Event("scroll"));
+    document.dispatchEvent(new Event("scroll"));
+    if (scroller) scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+    try {
+      const wheelEvt = new WheelEvent("wheel", {
+        deltaY: 500,
+        deltaMode: 0,
+        bubbles: true,
+        cancelable: true,
+      });
+      (listEl || document.body || window).dispatchEvent(wheelEvt);
+    } catch {
+      // ignore if WheelEvent unsupported
+    }
+  }
+
+  /**
+   * Scrolls cleanly to the TRUE bottom (0px remaining!) so Vue's infinite-scroll threshold
+   * always fires POST .../act58588/agentWithdrawList.
+   * CRITICAL: NEVER call lastLi.scrollIntoView({ block: "end" }) afterwards — bigo.tv has ~47px
+   * bottom padding below the last <li>, so block:"end" pulls scrollY BACK UP out of the bottom trigger zone!
+   */
+  async function triggerWindowScrollBottom() {
+    const maxH = computeTrueScrollBottom();
+    scrollToPosition(maxH + 600);
+    scrollScrollableAncestorsToBottom();
+    // Let Chrome's native scroll frame settle at exact bottom before dispatching fallback signals
+    await sleep(60);
+    dispatchScrollSignals();
+  }
+
+  async function scanAndScrollForOrder(order, options = { allowScrollOld: true }) {
+    const dateRange = readPortalDateRange();
+
+    // 1. Immediate scan of currently rendered cards
+    let cards = parseWithdrawCards();
+    let hit = findMatchingCard(cards, order);
+    if (hit) {
+      return {
+        hit,
+        needsReloadFirst: false,
+        scannedCount: cards.length,
+        newestTime: cards[0]?.orderTime || "",
+        oldestTime: cards[cards.length - 1]?.orderTime || "",
+        dateRange: dateRange.text,
+        outsideDateRange: false,
+        finalScrollY: Math.round(getCurrentScrollY()),
+        maxScrollH: Math.round(computeTrueScrollBottom()),
+        wasHidden: Boolean(document.hidden),
+      };
+    }
+
+    const targetTimeMs = parsePortalDateMs(order.orderTime);
+    const newestCardMs = cards.length > 0 ? parsePortalDateMs(cards[0].orderTime) : null;
+
+    // Fast path ONLY for genuinely brand-new orders (< 15 min old & strictly newer than top card)
+    const isRecentOrder =
+      targetTimeMs !== null && Math.abs(Date.now() - targetTimeMs) < 15 * 60_000;
+    if (
+      !options.allowScrollOld ||
+      (isRecentOrder && targetTimeMs !== null && newestCardMs !== null && targetTimeMs > newestCardMs + 30_000)
+    ) {
+      return {
+        hit: null,
+        needsReloadFirst: true,
+        scannedCount: cards.length,
+        newestTime: cards[0]?.orderTime || "",
+        oldestTime: cards[cards.length - 1]?.orderTime || "",
+        dateRange: dateRange.text,
+        outsideDateRange: false,
+        finalScrollY: Math.round(getCurrentScrollY()),
+        maxScrollH: Math.round(computeTrueScrollBottom()),
+        wasHidden: Boolean(document.hidden),
+      };
+    }
+
+    // 2. Reliable deep infinite-scroll for older orders (10 items per batch from /act58588/agentWithdrawList):
+    //    - Scrolls strictly to TRUE bottom (0px remaining) without pulling back up to last <li>.
+    //    - Uses 48-hour early-stop margin so global timezones (UTC-12..UTC+14) never stop early.
+    //    - If tab is hidden (background tab on VPS) and silent scroll stalls, briefly foregrounds bigo.tv
+    //      so Chrome's rendering/scroll pipeline fires cleanly, then restores the previous tab immediately!
+    let stagnantSteps = 0;
+    let tempActivatedPrevTabId = null;
+
+    try {
+      for (let step = 0; step < 150; step++) {
+        // Early-stop check BEFORE scrolling further once oldest card is > 48 hours earlier than bill timestamp
+        if (targetTimeMs !== null && cards.length > 0) {
+          const oldestCardMs = parsePortalDateMs(cards[cards.length - 1].orderTime);
+          if (oldestCardMs !== null && oldestCardMs < targetTimeMs - 48 * 60 * 60 * 1000) {
+            break;
+          }
+        }
+
+        const prevCount = cards.length;
+
+        if (stagnantSteps === 1) {
+          // Recovery 1: Nudge up 450px to reset Vue's scroll-direction tracker, then glide cleanly into bottom
+          const curY = getCurrentScrollY();
+          scrollToPosition(Math.max(0, curY - 450));
+          dispatchScrollSignals();
+          await sleep(180);
+          const nearBottom = Math.max(0, computeTrueScrollBottom() - window.innerHeight - 140);
+          scrollToPosition(nearBottom);
+          await sleep(70);
+          await triggerWindowScrollBottom();
+        } else if (stagnantSteps === 2) {
+          // Recovery 2: If tab is hidden in background (Chrome throttles rAF/scroll!), briefly foreground it
+          if (document.hidden && tempActivatedPrevTabId === null) {
+            const actRes = await sendBg({ type: "ACTIVATE_BIGO_TAB_TEMP" });
+            if (actRes?.ok && actRes.activated && actRes.previousTabId) {
+              tempActivatedPrevTabId = actRes.previousTabId;
+              await sleep(220);
+            }
+          }
+          const curY = getCurrentScrollY();
+          scrollToPosition(Math.max(0, curY - 550));
+          dispatchScrollSignals();
+          await sleep(180);
+          await triggerWindowScrollBottom();
+        } else if (stagnantSteps >= 3) {
+          // Recovery 3: Extra settle pause for peak-hour API jitter + deep upward nudge
+          await sleep(700);
+          const curY = getCurrentScrollY();
+          scrollToPosition(Math.max(0, curY - 500));
+          dispatchScrollSignals();
+          await sleep(160);
+          await triggerWindowScrollBottom();
+        } else {
+          await triggerWindowScrollBottom();
+        }
+
+        // Patient reactive wait (up to 4,500ms per API batch, exits immediately in ~200-400ms on DOM append!)
+        const grew = await waitForCondition(
+          () => parseWithdrawCards().length > prevCount,
+          4500,
+          80
+        );
+        cards = parseWithdrawCards();
+        hit = findMatchingCard(cards, order);
+        if (hit) {
+          return {
+            hit,
+            needsReloadFirst: false,
+            scannedCount: cards.length,
+            newestTime: cards[0]?.orderTime || "",
+            oldestTime: cards[cards.length - 1]?.orderTime || "",
+            dateRange: dateRange.text,
+            outsideDateRange: false,
+            finalScrollY: Math.round(getCurrentScrollY()),
+            maxScrollH: Math.round(computeTrueScrollBottom()),
+            wasHidden: Boolean(document.hidden),
+          };
+        }
+
+        if (grew && cards.length > prevCount) {
+          stagnantSteps = 0;
+          const oldestLabel = cards[cards.length - 1]?.orderTime || "";
+          setStatus(
+            `🔎 Đang cuộn tìm #${order.shortCode} (${order.bigoId}) — đã quét ${cards.length} đơn (tới ${oldestLabel})...`,
+            "warn"
+          );
+          continue;
+        }
+
+        if (isBigoListLoading()) {
+          await waitForCondition(
+            () => parseWithdrawCards().length > prevCount || !isBigoListLoading(),
+            3500,
+            100
+          );
+          cards = parseWithdrawCards();
+          hit = findMatchingCard(cards, order);
+          if (hit) {
+            return {
+              hit,
+              needsReloadFirst: false,
+              scannedCount: cards.length,
+              newestTime: cards[0]?.orderTime || "",
+              oldestTime: cards[cards.length - 1]?.orderTime || "",
+              dateRange: dateRange.text,
+              outsideDateRange: false,
+              finalScrollY: Math.round(getCurrentScrollY()),
+              maxScrollH: Math.round(computeTrueScrollBottom()),
+              wasHidden: Boolean(document.hidden),
+            };
+          }
+        }
+
+        if (cards.length === prevCount) {
+          stagnantSteps += 1;
+          if (stagnantSteps >= 4) break;
+        } else {
+          stagnantSteps = 0;
+        }
+      }
+    } finally {
+      if (tempActivatedPrevTabId !== null) {
+        await sendBg({ type: "RESTORE_PREVIOUS_TAB", tabId: tempActivatedPrevTabId });
+      }
+    }
+
+    const scannedCount = cards.length;
+    const newestTime = cards[0]?.orderTime || "";
+    const oldestTime = cards[cards.length - 1]?.orderTime || "";
+    const finalScrollY = Math.round(getCurrentScrollY());
+    const maxScrollH = Math.round(computeTrueScrollBottom());
+    const outsideDateRange = Boolean(
+      targetTimeMs !== null &&
+        ((dateRange.startMs !== null && targetTimeMs < dateRange.startMs - 24 * 60 * 60 * 1000) ||
+          (dateRange.endMs !== null && targetTimeMs > dateRange.endMs + 24 * 60 * 60 * 1000))
+    );
+
+    // Reset scroll back to top cleanly ONLY when burst queue is empty (preserves scrolled cards for queued older bills!)
+    if (orderQueue.length === 0) {
+      scrollToPosition(0);
+    }
+
+    return {
+      hit: null,
+      needsReloadFirst: false,
+      scannedCount,
+      newestTime,
+      oldestTime,
+      dateRange: dateRange.text,
+      outsideDateRange,
+      finalScrollY,
+      maxScrollH,
+      wasHidden: Boolean(document.hidden),
+    };
+  }
+
+  function getOrderReloadPolicy(order) {
+    const orderCreatedMs = order.createdAt ? new Date(order.createdAt).getTime() : 0;
+    const billTimeMs = parsePortalDateMs(order.orderTime);
+    // Brand-new orders (< 15 min old or missing timestamp) get up to 3 progressive reload checks
+    // (0.4s -> 2.5s -> 5.0s) so peak-hour Bigo indexing lag NEVER causes a false "not found"!
+    // Older historical orders (>= 15 min old) only need at most 1 clean reload if not found on first scroll.
+    const isFreshOrder =
+      billTimeMs === null || Math.abs(Date.now() - billTimeMs) < 15 * 60_000;
+    return {
+      isFreshOrder,
+      maxReloads: isFreshOrder ? 3 : 1,
+      orderCreatedMs,
+    };
+  }
+
+  async function reportOrderNotFound(order, scan) {
+    const rangeParts = [];
+    if (scan && scan.scannedCount > 0) {
+      rangeParts.push(`đã quét ${scan.scannedCount} đơn từ ${scan.newestTime || "?"} đến ${scan.oldestTime || "?"}`);
+    }
+    if (scan?.dateRange) {
+      rangeParts.push(`lọc ngày: ${scan.dateRange}`);
+    }
+    if (scan?.outsideDateRange) {
+      rangeParts.push("ngày đơn nằm ngoài bộ lọc trên web Bigo");
+    }
+    if (scan && typeof scan.finalScrollY === "number" && typeof scan.maxScrollH === "number") {
+      rangeParts.push(`scroll=${scan.finalScrollY}/${scan.maxScrollH}${scan.wasHidden ? " [tab ẩn]" : ""}`);
+    }
+    const scanRangeNote = rangeParts.length > 0 ? ` (${rangeParts.join(" | ")})` : "";
+    const res = await callApiWithRetry(`/api/bigo/orders/${order.id}/verify-result`, "POST", {
+      verified: false,
+      reason: `Không tìm thấy đơn rút đậu khớp ${order.bigoId} ($${order.usdAmount}) trên web bigo.tv${scanRangeNote}.`,
+    });
+    if (res.ok) {
+      setStatus(
+        `⚠️ Không tìm thấy đơn ${order.bigoId} ($${order.usdAmount}) trên web Bigo — đã báo chờ ADM duyệt!`,
+        "warn"
+      );
+    } else {
+      // Transient backend error -> release lock so next 6s poll retries cleanly!
+      handledOrderIds.delete(order.id);
+      setStatus(`Lỗi báo trạng thái về ZaloKC (sẽ tự thử lại): ${res.error}`, "err");
+    }
+  }
+
+  async function verifyWithdrawOrderOnCurrentDom(order) {
+    const queueSuffix = orderQueue.length > 0 ? ` (còn ${orderQueue.length} đơn trong hàng đợi)` : "";
+    setStatus(
+      `🔎 Đang đối chiếu đơn #${order.shortCode}: ${order.bigoId} ($${order.usdAmount})${queueSuffix}...`,
+      "warn"
+    );
+
+    // If logged out on #/login, wait up to 16s for bigo_login.js auto-relogin to complete
+    if (location.hash.toLowerCase().includes("#/login")) {
+      setStatus("🔐 Bigo bị đăng xuất — đang chờ tự đăng nhập lại...", "warn");
+      const loggedBackIn = await waitForCondition(
+        () => !location.hash.toLowerCase().includes("#/login"),
+        16_000,
+        250
+      );
+      if (!loggedBackIn) {
+        setStatus(
+          "⚠️ Bigo đang ở màn hình đăng nhập. Hãy kiểm tra đăng nhập trên tab này!",
+          "err"
+        );
+        handledOrderIds.delete(order.id);
+        return { action: "abort_login" };
+      }
+    }
+
+    if (!location.hash.includes("withdrawOrderList")) {
+      location.hash = "#/withdrawOrderList";
+    }
+
+    // Patient 10s wait for initial cards to render on SPA mount / reload under peak load
+    await waitForCondition(() => parseWithdrawCards().length > 0, 10_000, 100);
+    await sleep(80);
+
+    if (parseWithdrawCards().length === 0) {
+      // NEVER falsely declare "not found" when 0 cards rendered (network blip / slow Bigo portal)!
+      return {
+        action: "defer_reload",
+        order,
+        maxReloads: 3,
+        emptyList: true,
+        scan: { scannedCount: 0, newestTime: "", oldestTime: "" },
+      };
+    }
+
+    const scan = await scanAndScrollForOrder(order, { allowScrollOld: true });
+    if (scan.hit) {
+      const hit = scan.hit;
+      hit.cardEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      hit.cardEl.style.outline = "2.5px solid #10b981";
+      hit.cardEl.style.borderRadius = "10px";
+
+      const res = await callApiWithRetry(`/api/bigo/orders/${order.id}/verify-result`, "POST", {
+        verified: true,
+        bigoId: hit.bigoId,
+        beansAmount: hit.beansAmount,
+        usdAmount: hit.usdAmount,
+        orderTime: hit.orderTime,
+        portalStatus: hit.portalStatus,
+        portalNickname: hit.nickname,
+      });
+
+      if (res.ok) {
+        setStatus(
+          `✅ Đã đối chiếu khớp ${hit.bigoId} ($${hit.usdAmount} • ${hit.portalStatus}) & báo công nợ về Zalo!`,
+          "ok"
+        );
+      } else {
+        // Release so next 6s poll retries cleanly instead of silently dropping!
+        handledOrderIds.delete(order.id);
+        setStatus(`Lỗi gửi kết quả đối chiếu về ZaloKC (sẽ tự thử lại): ${res.error}`, "err");
+      }
+      return { action: "verified" };
+    }
+
+    const { isFreshOrder, maxReloads, orderCreatedMs } = getOrderReloadPolicy(order);
+    const alreadyFreshForOldOrder =
+      !isFreshOrder && orderCreatedMs > 0 && pageLoadedAtMs >= orderCreatedMs + 500;
+
+    if (!alreadyFreshForOldOrder) {
+      return {
+        action: "defer_reload",
+        order,
+        maxReloads,
+        emptyList: false,
+        scan,
+      };
+    }
+
+    return { action: "report_not_found", order, scan };
+  }
+
+  /**
+   * 2-Phase Burst-Smart Queue Draining:
+   *  - Pass 1: Verify ALL queued orders that are ALREADY visible on the current DOM first (zero wasted reloads!).
+   *  - Pass 2: If any orders weren't visible yet (e.g. brand-new orders awaiting Bigo refresh), trigger ONE
+   *    shared page reload for the entire deferred batch instead of reloading once per order!
+   */
+  async function drainQueue() {
+    if (verifyInFlight) return;
+    verifyInFlight = true;
+    collapsed = false;
+    render();
+
+    try {
+      while (orderQueue.length > 0) {
+        const deferredReloads = [];
+        const immediateNotFound = [];
+        let abortedForLogin = false;
+
+        // Pass 1: Sweep all currently queued orders on the live DOM before reloading!
+        while (orderQueue.length > 0) {
+          const next = orderQueue.shift();
+          if (!next) continue;
+          let outcome;
+          try {
+            outcome = await verifyWithdrawOrderOnCurrentDom(next);
+          } catch (err) {
+            // Never silently strand an order on an unexpected DOM/runtime exception — release & retry on next poll!
+            handledOrderIds.delete(next.id);
+            setStatus(`⚠️ Lỗi tạm khi quét #${next.shortCode} (sẽ tự thử lại): ${String(err?.message || err)}`, "warn");
+            continue;
+          }
+          if (outcome.action === "abort_login") {
+            // Re-release any other queued orders so next poll picks them all up after login
+            while (orderQueue.length > 0) {
+              const rem = orderQueue.shift();
+              if (rem?.id) handledOrderIds.delete(rem.id);
+            }
+            abortedForLogin = true;
+            break;
+          }
+          if (outcome.action === "defer_reload") {
+            deferredReloads.push(outcome);
+          } else if (outcome.action === "report_not_found") {
+            immediateNotFound.push(outcome);
+          }
+        }
+
+        if (abortedForLogin) return;
+
+        for (const item of immediateNotFound) {
+          await reportOrderNotFound(item.order, item.scan);
+        }
+
+        if (deferredReloads.length > 0) {
+          const batchRes = await sendBg({
+            type: "CONSUME_BIGO_RELOAD_BATCH",
+            items: deferredReloads.map((d) => ({
+              orderId: d.order.id,
+              maxReloads: d.maxReloads,
+            })),
+          });
+          const eligibleIds = new Set(Array.isArray(batchRes?.eligibleIds) ? batchRes.eligibleIds : []);
+
+          // Finalize any orders that already exhausted all reload checks
+          for (const item of deferredReloads) {
+            if (eligibleIds.has(item.order.id)) continue;
+            if (item.emptyList) {
+              // Bigo page failed to load any cards -> NEVER falsely reject! Retry on next poll.
+              handledOrderIds.delete(item.order.id);
+              setStatus(
+                "⚠️ Danh sách đơn trên web bigo.tv đang trống (0 đơn) — sẽ tự kiểm tra lại sau vài giây!",
+                "warn"
+              );
+            } else {
+              await reportOrderNotFound(item.order, item.scan);
+            }
+          }
+
+          // Perform ONE shared reload for all still-eligible deferred orders!
+          if (batchRes?.ok && batchRes.allowed && eligibleIds.size > 0) {
+            const maxUsed = Number(batchRes.maxUsed || 1);
+            const settleDelayMs = maxUsed <= 1 ? 400 : maxUsed === 2 ? 2500 : 5000;
+            const summaryLabel =
+              eligibleIds.size === 1
+                ? `${deferredReloads.find((d) => eligibleIds.has(d.order.id))?.order?.bigoId || ""}`
+                : `${eligibleIds.size} đơn rút đậu`;
+            setStatus(
+              `🔄 Đang tải mới web Bigo để đối chiếu ${summaryLabel} (lần ${maxUsed}/3, đợi ${(settleDelayMs / 1000).toFixed(1)}s)...`,
+              "warn"
+            );
+            await sleep(settleDelayMs);
+            window.location.reload();
+            return;
+          }
+        }
+      }
+    } finally {
+      verifyInFlight = false;
+    }
+  }
+
+  function enqueueOrder(order) {
+    if (!order || !order.id) return;
+    const prevAddedAt = handledOrderIds.get(order.id);
+    if (prevAddedAt) {
+      // 24/7 Watchdog: if an order was marked handled > 3 minutes ago, queue is idle, AND server STILL
+      // says status='verifying', automatically recover and re-verify instead of stranding it forever!
+      if (!verifyInFlight && Date.now() - prevAddedAt > 180_000) {
+        handledOrderIds.delete(order.id);
+      } else {
+        return;
+      }
+    }
+    handledOrderIds.set(order.id, Date.now());
+    // Prune ancient handled entries (>30 min) so long-lived 24/7 tab keeps tiny memory footprint
+    if (handledOrderIds.size > 300) {
+      const cutoff = Date.now() - 30 * 60_000;
+      for (const [k, ts] of handledOrderIds.entries()) {
+        if (ts < cutoff) handledOrderIds.delete(k);
+      }
+    }
+    orderQueue.push(order);
+    void drainQueue();
+  }
+
+  async function pollOnce() {
+    let res = await callApi(
+      `/api/bigo/orders/verifying?bigoPaths=${encodeURIComponent(location.pathname + location.hash)}`,
+      "GET"
+    );
+    if (!res.ok) {
+      await sleep(1200);
+      res = await callApi(
+        `/api/bigo/orders/verifying?bigoPaths=${encodeURIComponent(location.pathname + location.hash)}`,
+        "GET"
+      );
+    }
+    if (!res.ok) {
+      connected = false;
+      setStatus(`Mất kết nối ZaloKC (127.0.0.1:4000): ${res.error}`, "err");
+      return;
+    }
+    const wasOff = !connected;
+    connected = true;
+    if (wasOff) {
+      setStatus("🟢 Đã kết nối ZaloKC Bot — sẵn sàng đối chiếu rút đậu Bigo!", "ok");
+    }
+    const list = Array.isArray(res.data?.orders) ? res.data.orders : [];
+    for (const o of list) {
+      if (o.status === "verifying") enqueueOrder(o);
+    }
+  }
+
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg && msg.type === "VERIFY_BIGO_WITHDRAW" && msg.order) {
+      connected = true;
+      enqueueOrder(msg.order);
+      sendResponse({ ok: true });
+      return true;
+    }
+    return false;
+  });
+
+  render();
+  void pollOnce();
+  const pollTimer = setInterval(() => void pollOnce(), 6000);
+
+  const onVisibilityChange = () => {
+    if (!document.hidden) void pollOnce();
+  };
+  document.addEventListener("visibilitychange", onVisibilityChange);
+
+  window.__zaloKcBigoCleanup = () => {
+    clearInterval(pollTimer);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    host.remove();
+  };
+})();

@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <title>ZaloKC Bridge (bcms.live)</title>
+    <style>
+      body {
+        width: 330px;
+        margin: 0;
+        padding: 14px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: #f8fafc;
+        color: #0f172a;
+        font-size: 12.5px;
+      }
+      h2 {
+        margin: 0 0 4px;
+        font-size: 14px;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .sub {
+        margin: 0 0 12px;
+        color: #64748b;
+        font-size: 11px;
+        line-height: 1.4;
+      }
+      label {
+        display: block;
+        font-weight: 600;
+        font-size: 11.5px;
+        margin-bottom: 4px;
+      }
+      input[type="password"],
+      input[type="text"] {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 8px 10px;
+        border: 1px solid #cbd5e1;
+        border-radius: 10px;
+        font-family: monospace;
+        font-size: 11.5px;
+        background: #fff;
+      }
+      .check {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        margin-top: 10px;
+        font-size: 11.5px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .row {
+        display: flex;
+        gap: 8px;
+        margin-top: 12px;
+      }
+      button {
+        flex: 1;
+        border: none;
+        border-radius: 10px;
+        padding: 8px 10px;
+        font-size: 12px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+      .primary {
+        background: #0068ff;
+        color: #fff;
+      }
+      .secondary {
+        background: #e2e8f0;
+        color: #1e293b;
+      }
+      #status {
+        margin-top: 10px;
+        padding: 8px 10px;
+        border-radius: 10px;
+        font-size: 11.5px;
+        background: #e2e8f0;
+        color: #334155;
+        display: none;
+      }
+      #status.ok {
+        display: block;
+        background: #ecfdf5;
+        color: #065f46;
+        border: 1px solid #a7f3d0;
+      }
+      #status.err {
+        display: block;
+        background: #fef2f2;
+        color: #991b1b;
+        border: 1px solid #fecaca;
+      }
+      .sec-note {
+        margin-top: 12px;
+        padding: 8px;
+        border-radius: 10px;
+        background: #eff6ff;
+        border: 1px solid #bfdbfe;
+        font-size: 10.5px;
+        color: #1e40af;
+        line-height: 1.4;
+      }
+    </style>
+  </head>
+  <body>
+    <h2>🔒 ZaloKC ↔ bcms.live Bridge</h2>
+    <p class="sub">
+      Lấy <strong>Bridge Secret Token</strong> từ tab <em>Kết nối bcms.live</em> tại
+      <code>http://localhost:3000</code> và dán vào bên dưới.
+    </p>
+
+    <label for="token">Bridge Secret Token (256-bit)</label>
+    <input id="token" type="password" placeholder="Dán mã 64 ký tự từ Dashboard..." />
+
+    <label class="check">
+      <input id="autoApprovePending" type="checkbox" checked />
+      <span><strong>Zalo ➔ BCMS:</strong> Tự kiểm tra &amp; bấm Duyệt đơn khớp trên <code>Yêu cầu cần xử lý</code></span>
+    </label>
+
+    <label class="check">
+      <input id="realtimeHistorySync" type="checkbox" checked />
+      <span><strong>BCMS (Điện thoại / Duyệt tay) ➔ Zalo:</strong> Tự cập nhật nhẹ <code>/fund/history</code> mỗi 8s (kể cả tab nền) cho các nhóm bật 2 chiều</span>
+    </label>
+
+    <label class="check">
+      <input id="autoFill" type="checkbox" checked />
+      <span>Tự điền sẵn form Chuyển / Thu hồi (khi dùng chế độ tạo lệnh mới)</span>
+    </label>
+
+    <div class="row">
+      <button id="btnSave" class="primary">Lưu &amp; Kiểm tra</button>
+      <button id="btnBcms" class="secondary">Mở 2 tab BCMS</button>
+      <button id="btnOpen" class="secondary">Dashboard</button>
+    </div>
+
+    <div id="status"></div>
+
+    <div class="sec-note">
+      <strong>Bảo mật Zero-Credential (v2.0):</strong> Extension chỉ nghe thụ động trên
+      <code>/fund/history</code> (không spam Refresh), chỉ giao tiếp cục bộ với
+      <code>127.0.0.1:4000</code>, tuyệt đối không đọc mật khẩu, cookie hay token.
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
