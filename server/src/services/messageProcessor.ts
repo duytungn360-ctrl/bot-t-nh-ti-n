@@ -804,7 +804,7 @@ export class MessageProcessor {
             "• add kc 50k (hoặc add kc 300k 462 để tính rate riêng cho đơn đó) — Bán KC, ghi âm nợ",
             "• @Bot chuyển <tên CTV> 200k — Chuyển nội bộ BCMS (KHÔNG tính tiền)",
             "• @Bot chuyển <tên CTV> 200k 462 — Chuyển nội bộ BCMS + TÍNH TIỀN theo rate 462",
-            "• OK add — Duyệt & tính tiền đơn order CTV vừa báo từ bcms.live",
+            "• OK add (hoặc OK add 465 để tính theo rate 465 riêng đơn đó) — Duyệt & tính tiền đơn order CTV từ bcms.live",
             "• tru kc 50k — Trừ/hoàn 50,000 KC (giảm nợ)",
             "• ck 50tr (hoặc +50tr) — Cộng tiền khách CK thủ công",
             "• tru tien 5tr (hoặc -5tr) — Ghi nợ thêm tiền mặt",
@@ -1565,12 +1565,20 @@ export class MessageProcessor {
           };
         }
 
+        let effectiveRequestId = cmd.requestId;
+        if (!effectiveRequestId && ctx.quotedMessage?.text) {
+          const quoteIdMatch = ctx.quotedMessage.text.match(/#(\d{5,10})\b/);
+          if (quoteIdMatch) {
+            effectiveRequestId = quoteIdMatch[1];
+          }
+        }
+
         let targetAlert = openAlerts[0];
-        if (cmd.requestId) {
-          const byId = openAlerts.find((a) => a.bcmsRequestId === cmd.requestId);
+        if (effectiveRequestId) {
+          const byId = openAlerts.find((a) => a.bcmsRequestId === effectiveRequestId);
           if (!byId) {
             return {
-              replyText: `⚠️ Không tìm thấy đơn chờ #${cmd.requestId} thuộc nhóm "${ctx.group.name}". (Đơn thuộc nhóm khác hoặc đã xử lý!)`,
+              replyText: `⚠️ Không tìm thấy đơn chờ #${effectiveRequestId} thuộc nhóm "${ctx.group.name}". (Đơn thuộc nhóm khác hoặc đã xử lý!)`,
             };
           }
           targetAlert = byId;
@@ -1582,11 +1590,12 @@ export class MessageProcessor {
                 `• #${a.bcmsRequestId} — CTV ${a.bcmsCtvName}: ${formatNumber(a.kcAmount)} KC`
             )
             .join("\n");
+          const rateSample = cmd.rateOverride !== null ? ` ${formatRate(cmd.rateOverride)}` : "";
           return {
             replyText: [
               `⚠️ Nhóm đang có ${openAlerts.length} đơn order chờ duyệt cùng lúc:`,
               listText,
-              `👉 ADM nhắn "OK add <mã đơn>" (VD: OK add ${openAlerts[0].bcmsRequestId}) để duyệt chính xác nhé!`,
+              `👉 ADM reply thẳng tin báo đơn hoặc nhắn "OK add <mã đơn>${rateSample}" (VD: OK add ${openAlerts[0].bcmsRequestId}${rateSample}) để duyệt chính xác nhé!`,
             ].join("\n"),
           };
         }

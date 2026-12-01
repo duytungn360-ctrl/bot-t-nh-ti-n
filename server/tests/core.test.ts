@@ -332,6 +332,38 @@ test("parseCtvCommand supports @Bot mentions, direct commands, and avoids false 
     kcAmount: 20_000,
     rateOverride: null,
   });
+  // OK add with optional custom rate & order ID variations
+  assert.deepEqual(parseCtvCommand("ok add 465"), {
+    type: "approve_bcms_order",
+    requestId: null,
+    rateOverride: 465,
+  });
+  assert.deepEqual(parseCtvCommand("OK add 465.5"), {
+    type: "approve_bcms_order",
+    requestId: null,
+    rateOverride: 465.5,
+  });
+  assert.deepEqual(parseCtvCommand("ok add r465"), {
+    type: "approve_bcms_order",
+    requestId: null,
+    rateOverride: 465,
+  });
+  assert.deepEqual(parseCtvCommand("okadd 465"), {
+    type: "approve_bcms_order",
+    requestId: null,
+    rateOverride: 465,
+  });
+  assert.deepEqual(parseCtvCommand("ok add #5355200 465"), {
+    type: "approve_bcms_order",
+    requestId: "5355200",
+    rateOverride: 465,
+  });
+  assert.deepEqual(parseCtvCommand("ok add 465 #5355200"), {
+    type: "approve_bcms_order",
+    requestId: "5355200",
+    rateOverride: 465,
+  });
+  assert.equal(parseCtvCommand("ok add giúp anh nhé"), null);
   assert.deepEqual(parseCtvCommand("@Bot chuyển ctv lép 68 5000"), {
     type: "internal_transfer",
     ctvQuery: "ctv lép 68",
@@ -1573,6 +1605,43 @@ test("BCMS 4-layer security (token rotation, owner-only, safety caps) & strict 1
     assert.equal(unbilledDone.entry, null);
     assert.equal(unbilledDone.zaloReplyText, "Đã chuyển 30,000 kc cho CTV HỒ LY CHÍNH");
     assert.equal(ledger.getCurrentBalance(testtGroup.id), -83_100_000);
+
+    // 14j. "ok add 465" (explicit custom rate) + Zalo quote-reply when 2 orders are pending!
+    bcms.syncPendingOrders([
+      { bcmsRequestId: "5358881", bcmsCtvName: "HỒ LY CHÍNH", kcAmount: 10_000 },
+      { bcmsRequestId: "5358882", bcmsCtvName: "HỒ LY CHÍNH", kcAmount: 20_000 },
+    ]);
+    // Reply (quote) directly to #5358881 with "ok add 465" -> approves #5358881 at rate 465 (group default 300 untouched!)
+    const okAddCustomRate = await processor.handleTextMessage({
+      group: testtGroup,
+      senderZaloId: "u-tung",
+      senderName: "Nguyễn Duy Tùng",
+      text: "ok add 465",
+      quotedMessage: {
+        text: "🔔 CTV HỒ LY CHÍNH đã order 10,000 KC (#5358881) — anh có muốn duyệt không?",
+      },
+      silentPendingIfOnline: false,
+    });
+    assert.ok(okAddCustomRate.replyText?.includes("#5358881"));
+    assert.ok(okAddCustomRate.replyText?.includes("rate riêng 465"));
+    assert.equal(ledger.getGroupById(testtGroup.id)?.kcRate, 300); // group default rate stays 300!
+
+    const customRateTask = bcms
+      .listTasks({ status: ["pending"] })
+      .find((t) => t.claimedBcmsTxId === "5358881")!;
+    assert.ok(customRateTask);
+    assert.equal(customRateTask.rateUsed, 465);
+    const customRateDone = bcms.completeTask(customRateTask.id, {
+      bcmsTxId: "5358881",
+      bcmsApproved: true,
+      bcmsCtvNameActual: "HỒ LY CHÍNH",
+    });
+    assert.equal(customRateDone.entry?.vndDelta, -4_650_000);
+    assert.equal(
+      customRateDone.zaloReplyText,
+      "Đã add 10,000 kc cho CTV HỒ LY CHÍNH\nADD KC: 10,000 | rate 465 | -4,650,000 đ\nCòn nợ: -87,750,000 đ\n✅ Đã xác nhận trên BCMS"
+    );
+    assert.equal(ledger.getCurrentBalance(testtGroup.id), -87_750_000);
 
     // 15. Durable Zalo outbox guarantees 100% delivery via persistent retry queue
     const outboxId = ledger.enqueueOutboxMessage({

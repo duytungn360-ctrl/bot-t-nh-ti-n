@@ -738,22 +738,60 @@ export function parseCtvCommand(
   }
 
   // 12b. Approve pending BCMS order alerted in this exact group:
-  //      "ok add", "OK add", "ok add kc", "ok add 462", "ok add 5355200", "ok add #5355200 462"
-  const okAddMatch = lower.match(
-    /^ok\s+add(?:\s+kc)?(?:\s+#?(\d{5,10}))?(?:\s+(?:(?:rate|gia)\s+)?(\d+(?:[.,]\d+)?))?$/i
-  );
+  //      "ok add", "OK add", "okadd", "ok add kc",
+  //      "ok add 465", "ok add 465.5", "ok add rate 465", "ok add r465", "ok add x465",
+  //      "ok add 5355200", "ok add #5355200 465", "ok add 465 #5355200"
+  const okAddMatch = lower.match(/^ok\s*add(?:\s+kc)?(?:\s+(.+))?$/i);
   if (okAddMatch) {
-    let requestId: string | null = okAddMatch[1] ?? null;
-    let rateOverride: number | null = okAddMatch[2] ? parseKcRate(okAddMatch[2]) : null;
-    // Handle shorthand "ok add 462" (single short number after "ok add" is rateOverride, NOT a 6-8 digit request ID!)
-    if (requestId && !rateOverride && requestId.length <= 5) {
-      const maybeRate = parseKcRate(requestId);
-      if (maybeRate !== null && maybeRate <= 50_000) {
-        rateOverride = maybeRate;
-        requestId = null;
-      }
+    const rest = (okAddMatch[1] || "").trim();
+    if (!rest) {
+      return { type: "approve_bcms_order", requestId: null, rateOverride: null };
     }
-    return { type: "approve_bcms_order", requestId, rateOverride };
+    const rawTokens = rest.split(/\s+/).filter(Boolean);
+    let requestId: string | null = null;
+    let rateOverride: number | null = null;
+    let valid = true;
+
+    for (const tok of rawTokens) {
+      if (/^(?:rate|gia|x|\*|×)$/i.test(tok)) continue;
+
+      const explicitId = tok.match(/^#(\d{5,10})$/);
+      if (explicitId && !requestId) {
+        requestId = explicitId[1];
+        continue;
+      }
+
+      const prefixedRate = tok.match(/^(?:r|rate|x|\*|×)(\d+(?:[.,]\d+)?)$/i);
+      if (prefixedRate && rateOverride === null) {
+        const r = parseKcRate(prefixedRate[1]);
+        if (r !== null && r <= 50_000) {
+          rateOverride = r;
+          continue;
+        }
+      }
+
+      // Bare 6-10 digit integer without decimal -> BCMS order request ID (e.g. "5355200")
+      if (/^\d{6,10}$/.test(tok) && !requestId) {
+        requestId = tok;
+        continue;
+      }
+
+      // Rate value (e.g. "465", "465.5", "465,5", "500")
+      if (/^\d+(?:[.,]\d+)?(?:vnd|d)?$/i.test(tok) && !/^0\d+/.test(tok) && rateOverride === null) {
+        const r = parseKcRate(tok);
+        if (r !== null && r <= 50_000) {
+          rateOverride = r;
+          continue;
+        }
+      }
+
+      valid = false;
+      break;
+    }
+
+    if (valid && (requestId !== null || rateOverride !== null)) {
+      return { type: "approve_bcms_order", requestId, rateOverride };
+    }
   }
 
   // 13. Approve pending bill: "duyet B1234", "ok B1234"
