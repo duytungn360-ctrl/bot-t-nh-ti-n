@@ -5,6 +5,7 @@ web/node_modules/
 web/.next/
 dist/
 server/dist/
+*.tsbuildinfo
 .env
 .env.*
 !.env.example
