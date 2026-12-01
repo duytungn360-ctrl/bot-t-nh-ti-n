@@ -50,12 +50,15 @@ function Save-UpdateConfig {
     $repoSlug = Normalize-RepoSlug $rawRepo
     $branchInput = Read-Host "2. Nhap ten nhanh (bam Enter de mac dinh: main)"
     $branch = if ([string]::IsNullOrWhiteSpace($branchInput)) { "main" } else { $branchInput.Trim() }
-    Write-Host "3. Nhap GitHub Read-Only Token (github_pat_... - se duoc an ky tu khi nhap):" -ForegroundColor White
-    $secToken = Read-Host -AsSecureString
-    $protected = ConvertFrom-SecureString $secToken
-    if (-not $protected) {
-        throw "Token trong! Vui long nhap GitHub Read-Only Token hop le."
+    Write-Host "3. Dan GitHub Read-Only Token (github_pat_... - dung CHUOT PHAI de dan, khong dung Ctrl+V):" -ForegroundColor White
+    $rawToken = (Read-Host "   Token").Trim()
+    # Strip any accidental control characters / whitespace
+    $cleanToken = ($rawToken -replace "[\x00-\x1F\x7F\s]+", "").Trim()
+    if ($cleanToken.Length -lt 20) {
+        throw "Token qua ngan hoac chua dan duoc (chi nhan $($cleanToken.Length) ky tu)! Hay dung CHUOT PHAI de dan lai."
     }
+    $secToken = ConvertTo-SecureString -String $cleanToken -AsPlainText -Force
+    $protected = ConvertFrom-SecureString $secToken
 
     $cfgObj = [ordered]@{
         repo = $repoSlug
@@ -64,6 +67,7 @@ function Save-UpdateConfig {
         configuredAt = (Get-Date).ToString("o")
     }
     $cfgObj | ConvertTo-Json -Depth 3 | Set-Content -Path $configPath -Encoding UTF8
+    Clear-Host
     Write-Host "[OK] Da ma hoa & luu cau hinh ket noi toi $repoSlug ($branch)." -ForegroundColor Green
     Write-Host ""
 }
