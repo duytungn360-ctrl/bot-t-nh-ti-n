@@ -79,7 +79,6 @@ function isPortalStatusCancelled(portalStatus: string | null | undefined): boole
   const norm = normalizeStatusText(portalStatus);
   return (
     norm.includes("da huy") ||
-    norm.includes("khong nhan don") ||
     norm.includes("tu choi") ||
     norm.includes("cancel") ||
     norm.includes("reject") ||
@@ -1721,7 +1720,7 @@ export class BigoService {
   }
 
   public recordAutoFollowUpResult(params: {
-    actionType?: "official_review" | "confirm_payment";
+    actionType?: "official_review" | "confirm_payment" | "confirm_unaccepted";
     bigoId: string;
     usdAmount: number;
     beansAmount?: number | null;
@@ -1732,7 +1731,12 @@ export class BigoService {
     alreadyClaimed?: boolean;
     detail?: string | null;
   }): void {
-    const actionType = params.actionType === "confirm_payment" ? "confirm_payment" : "official_review";
+    const actionType =
+      params.actionType === "confirm_payment"
+        ? "confirm_payment"
+        : params.actionType === "confirm_unaccepted"
+          ? "confirm_unaccepted"
+          : "official_review";
     const cleanId = String(params.bigoId || "").trim();
     const usd = Number(params.usdAmount || 0);
     const timePart = params.orderTime?.trim() ? ` • ${params.orderTime.trim()}` : "";
@@ -1745,17 +1749,22 @@ export class BigoService {
         orderTime: params.orderTime,
         beansAmount: params.beansAmount,
       });
-    // Namespace payment-confirm claims as "pay::<key>" so an order that transitions from
-    // "Chờ đánh giá chính thức" -> "Chưa thanh toán" is NEVER blocked by its Stage 1 claim!
+    // Namespace claim keys by stage ("<key>", "pay::<key>", "unacc::<key>") so state transitions
+    // across Bigo order stages NEVER block subsequent stage actions!
     const dbKey =
       actionType === "confirm_payment"
         ? baseKey && !baseKey.startsWith("pay::")
           ? `pay::${baseKey}`
           : baseKey
-        : baseKey;
+        : actionType === "confirm_unaccepted"
+          ? baseKey && !baseKey.startsWith("unacc::")
+            ? `unacc::${baseKey}`
+            : baseKey
+          : baseKey;
     const nowIso = new Date().toISOString();
 
-    if (actionType === "confirm_payment") {
+    if (actionType === "confirm_payment" || actionType === "confirm_unaccepted") {
+      const isUnaccepted = actionType === "confirm_unaccepted";
       if (params.succeeded) {
         this.lastAutoPayConfirmAtMs = Date.now();
         if (dbKey) {
@@ -1763,21 +1772,32 @@ export class BigoService {
             .prepare(
               `INSERT INTO bigo_official_review_claims (
                 portal_order_key, bigo_id, usd_amount, order_time, status, claimed_at
-              ) VALUES (?, ?, ?, ?, 'payment_confirmed', ?)
-              ON CONFLICT(portal_order_key) DO UPDATE SET status = 'payment_confirmed', claimed_at = excluded.claimed_at`
+              ) VALUES (?, ?, ?, ?, ?, ?)
+              ON CONFLICT(portal_order_key) DO UPDATE SET status = excluded.status, claimed_at = excluded.claimed_at`
             )
-            .run(dbKey, cleanId, usd, params.orderTime?.trim() || null, nowIso);
+            .run(
+              dbKey,
+              cleanId,
+              usd,
+              params.orderTime?.trim() || null,
+              isUnaccepted ? "unaccepted_confirmed" : "payment_confirmed",
+              nowIso
+            );
         }
         this.ledger.addLog(
           "info",
-          "bigo.auto_confirm_payment_done",
-          `Đã tự bấm "Xác nhận thanh toán → Tôi đã đọc và đồng ý → Xác nhận" cho đơn Chưa thanh toán: ${cleanId}${nickPart} — $${formatUsdAmount(usd)}${timePart}`
+          isUnaccepted ? "bigo.auto_confirm_unaccepted_done" : "bigo.auto_confirm_payment_done",
+          isUnaccepted
+            ? `Đã tự bấm "Xác nhận → Tôi đã đọc và đồng ý → Xác nhận" cho đơn Không nhận đơn đặt: ${cleanId}${nickPart} — $${formatUsdAmount(usd)}${timePart}`
+            : `Đã tự bấm "Xác nhận thanh toán → Tôi đã đọc và đồng ý → Xác nhận" cho đơn Chưa thanh toán: ${cleanId}${nickPart} — $${formatUsdAmount(usd)}${timePart}`
         );
       } else {
         this.ledger.addLog(
           "warn",
-          "bigo.auto_confirm_payment_failed",
-          `Chưa bấm được "Xác nhận thanh toán" cho ${cleanId}${nickPart} ($${formatUsdAmount(usd)}${timePart}): ${params.detail?.trim() || "chưa rõ nguyên nhân"}`
+          isUnaccepted ? "bigo.auto_confirm_unaccepted_failed" : "bigo.auto_confirm_payment_failed",
+          isUnaccepted
+            ? `Chưa bấm được xác nhận cho đơn Không nhận đơn đặt ${cleanId}${nickPart} ($${formatUsdAmount(usd)}${timePart}): ${params.detail?.trim() || "chưa rõ nguyên nhân"}`
+            : `Chưa bấm được "Xác nhận thanh toán" cho ${cleanId}${nickPart} ($${formatUsdAmount(usd)}${timePart}): ${params.detail?.trim() || "chưa rõ nguyên nhân"}`
         );
       }
       return;

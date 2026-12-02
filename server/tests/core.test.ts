@@ -5946,6 +5946,81 @@ test("Bigo official-review auto-follow-up config, Owner toggle, and audit loggin
     });
     assert.ok(onPay.replyText?.includes("BẬT"));
     assert.equal(config.getBigoUnconfirmedReminderConfig().autoConfirmUnpaidOrder, true);
+
+    // Stage 2b ("Không nhận đơn đặt"):
+    //  1) MUST NOT be treated as cancelled during withdrawal bill verification (auto-approves & credits!)
+    const beanGrp = ledger.upsertGroup({
+      zaloGroupId: "z-bean-unacc",
+      name: "🫘 Test Unaccepted",
+      isActive: true,
+      kcRate: 0,
+    });
+    const unaccBill = bigo.createOrderFromBill({
+      group: beanGrp,
+      senderZaloId: "u-idol-unacc",
+      senderName: "Idol Unacc",
+      parsedAI: {
+        documentType: "bigo_bean_withdraw",
+        isTransferBill: false,
+        transferStatus: "unknown",
+        amount: null,
+        currency: "USD",
+        bankName: null,
+        senderName: null,
+        senderAccount: null,
+        receiverName: null,
+        receiverAccount: null,
+        receiverBank: null,
+        transactionCode: null,
+        transferTime: "2026-12-02 23:30:00",
+        memo: null,
+        bigoId: "UNACC_IDOL_1",
+        beansAmount: 21000,
+        usdAmount: 100,
+        bigoResellerName: "HỒ LY",
+        bigoOrderStatus: "under_review",
+        confidence: 0.98,
+        reasoning: "Valid withdrawal bill",
+      },
+      imagePath: null,
+      imageHash: "hash-unacc-1",
+    });
+    const verifiedUnacc = bigo.submitVerificationResult(unaccBill.id, {
+      verified: true,
+      bigoId: "UNACC_IDOL_1",
+      beansAmount: 21000,
+      usdAmount: 100,
+      orderTime: "2026-12-02 23:30:00",
+      portalStatus: "Không nhận đơn đặt",
+      portalNickname: "Idol Unacc",
+    });
+    assert.equal(verifiedUnacc.order.status, "approved");
+    assert.ok(verifiedUnacc.entry && verifiedUnacc.entry.vndDelta > 0);
+
+    //  2) confirm_unaccepted stores separate "unacc::" SQLite claim key and audit log!
+    bigo.recordAutoFollowUpResult({
+      actionType: "confirm_unaccepted",
+      bigoId: "UNACC_IDOL_1",
+      usdAmount: 100,
+      beansAmount: 21000,
+      orderTime: "2026-12-02 23:30:00",
+      portalOrderKey: "unacc_idol_1|100.00|2026-12-02 23:30:00",
+      portalNickname: "Idol Unacc",
+      succeeded: true,
+    });
+    assert.ok(
+      bigo
+        .getUnconfirmedScanHint()
+        .claimedFollowUpKeys.includes("unacc::unacc_idol_1|100.00|2026-12-02 23:30:00")
+    );
+    assert.ok(
+      ledger
+        .listLogs(10)
+        .some(
+          (l) =>
+            l.event === "bigo.auto_confirm_unaccepted_done" && l.message.includes("UNACC_IDOL_1")
+        )
+    );
   } finally {
     db.close();
     fs.rmSync(tempUploads, { recursive: true, force: true });

@@ -1411,7 +1411,7 @@ export function createApiRouter(deps: {
   router.post("/bigo/auto-followup/log", requireBridgeToken, (req, res) => {
     try {
       const schema = z.object({
-        actionType: z.enum(["official_review", "confirm_payment"]).optional(),
+        actionType: z.enum(["official_review", "confirm_payment", "confirm_unaccepted"]).optional(),
         bigoId: z.string().min(1),
         usdAmount: z.number().nonnegative(),
         beansAmount: z.number().nullable().optional(),

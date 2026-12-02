@@ -1015,7 +1015,7 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
                   }}
                   className="h-4 w-4 rounded border-emerald-300 text-emerald-600 focus:ring-emerald-500"
                 />
-                Tự bấm &ldquo;Xác nhận thanh toán → Tôi đã đọc và đồng ý → Xác nhận&rdquo; với đơn &ldquo;Chưa thanh toán&rdquo;
+                Tự bấm &ldquo;Xác nhận → Tôi đã đọc và đồng ý → Xác nhận&rdquo; với đơn &ldquo;Chưa thanh toán&rdquo; &amp; &ldquo;Không nhận đơn đặt&rdquo;
               </label>
               {data?.unconfirmedScanHint?.lastAutoPayConfirmAt && (
                 <span className="text-[11px] text-emerald-700">

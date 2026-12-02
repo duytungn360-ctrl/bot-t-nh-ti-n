@@ -1084,8 +1084,8 @@ export class MessageProcessor {
         );
         return {
           replyText: updated.autoConfirmUnpaidOrder
-            ? `✅ Đã BẬT tự động bấm "Xác nhận thanh toán → Tôi đã đọc và đồng ý → Xác nhận" cho đơn "Chưa thanh toán" trên bigo.tv (chỉ chạy lúc rảnh bill rút đậu).`
-            : `⏸️ Đã TẮT tự động xác nhận thanh toán cho đơn "Chưa thanh toán" trên bigo.tv.`,
+            ? `✅ Đã BẬT tự động bấm "Xác nhận → Tôi đã đọc và đồng ý → Xác nhận" cho đơn "Chưa thanh toán" & "Không nhận đơn đặt" trên bigo.tv (chỉ chạy lúc rảnh bill rút đậu).`
+            : `⏸️ Đã TẮT tự động xác nhận cho đơn "Chưa thanh toán" & "Không nhận đơn đặt" trên bigo.tv.`,
         };
       }
 

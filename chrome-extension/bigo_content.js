@@ -9,7 +9,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.19";
+  const SCRIPT_VERSION = "2.8.20";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -249,6 +249,17 @@
       norm.includes("don dat chua nap") ||
       norm.includes("unpaid") ||
       norm.includes("not paid")
+    );
+  }
+
+  function isPortalStatusUnacceptedText(raw) {
+    const norm = normalizeStatusText(raw);
+    return (
+      norm.includes("khong nhan don dat") ||
+      norm.includes("khong nhan don") ||
+      norm.includes("chua nhan don dat") ||
+      norm.includes("unaccepted") ||
+      norm.includes("not accepted")
     );
   }
 
@@ -1056,7 +1067,8 @@
     if (!isOnWithdrawOrderListRoute()) {
       const cancelModalBtn =
         document.querySelector(".withdraw-follow-confirm .btns .btn.cancel") ||
-        document.querySelector(".withdraw-order-confirm .btns .btn.cancel");
+        document.querySelector(".withdraw-order-confirm .btns .btn.cancel") ||
+        document.querySelector(".mask-box .dialog-container .btns .btn.cancel");
       if (cancelModalBtn) {
         try {
           cancelModalBtn.click();
@@ -1379,18 +1391,31 @@
     if (isLocallyFollowUpCoolingDown(payKey)) return false;
     const cardMs = parsePortalDateMs(card.orderTime);
     if (cardMs === null) return false;
-    // Safety window: only auto-confirm unpaid orders placed within the last 7 days
+    // Safety window: only auto-confirm unpaid orders placed within the last 14 days
     if (Date.now() - cardMs > UNPAID_CONFIRM_MAX_AGE_MS) return false;
     return true;
   }
 
-  function findConfirmPaymentPrimaryButton() {
+  function isCardEligibleForAutoConfirmUnaccepted(card) {
+    if (!card || !card.portalOrderKey) return false;
+    if (!isPortalStatusUnacceptedText(card.portalStatus)) return false;
+    const unaccKey = `unacc::${card.portalOrderKey}`;
+    if (serverClaimedFollowUpKeys.has(unaccKey)) return false;
+    if (isLocallyFollowUpCoolingDown(unaccKey)) return false;
+    const cardMs = parsePortalDateMs(card.orderTime);
+    if (cardMs === null) return false;
+    // Safety window: only auto-confirm unaccepted orders placed within the last 14 days
+    if (Date.now() - cardMs > UNPAID_CONFIRM_MAX_AGE_MS) return false;
+    return true;
+  }
+
+  function findConfirmPaymentPrimaryButton(allowUnacceptedConfirm = false) {
     const candidates = Array.from(
       document.querySelectorAll(
         ".buttons-container a.common-button.primary, footer a.common-button.primary, footer button.common-button.primary"
       )
     );
-    return (
+    const exactPaymentBtn =
       candidates.find((el) => {
         if (el.classList?.contains("inactive")) return false;
         const t = normalizeStatusText(el.textContent || "");
@@ -1399,43 +1424,114 @@
           t.includes("confirm payment") ||
           t.includes("confirm pay")
         );
+      }) || null;
+    if (exactPaymentBtn || !allowUnacceptedConfirm) return exactPaymentBtn;
+
+    // For "Không nhận đơn đặt", primary action button may say "Xác nhận", "Xác nhận đơn", "Nhận đơn đặt", etc.
+    // Explicitly exclude destructive/non-confirm buttons (Hủy, Từ chối, Liên hệ, Từ mình theo dõi, Đã nhận).
+    return (
+      candidates.find((el) => {
+        if (el.classList?.contains("inactive")) return false;
+        const t = normalizeStatusText(el.textContent || "").trim();
+        if (
+          !t ||
+          t.includes("huy") ||
+          t.includes("tu choi") ||
+          t.includes("reject") ||
+          t.includes("cancel") ||
+          t.includes("lien he") ||
+          t.includes("tu minh theo doi") ||
+          t.includes("da nhan")
+        ) {
+          return false;
+        }
+        return (
+          t.includes("xac nhan") ||
+          t.includes("nhan don") ||
+          t.includes("confirm") ||
+          t.includes("accept")
+        );
       }) || null
     );
   }
 
-  function isDetailPageUnpaidOrder() {
+  function isDetailPageUnpaidOrUnacceptedOrder(allowUnaccepted = false) {
     const titleStatus =
       document.querySelector(".withdraw-order-detail .title")?.textContent ||
       document.querySelector("header.order-list-detail-header-status")?.textContent ||
       "";
-    return isPortalStatusUnpaidText(titleStatus);
+    const detailStatus = document.querySelector("article.order-info .detail.orange")?.textContent || "";
+    if (isPortalStatusUnpaidText(titleStatus) || isPortalStatusUnpaidText(detailStatus)) return true;
+    if (
+      allowUnaccepted &&
+      (isPortalStatusUnacceptedText(titleStatus) || isPortalStatusUnacceptedText(detailStatus))
+    ) {
+      return true;
+    }
+    return false;
   }
 
   function findPaymentConfirmModalElements() {
-    const dialog = document.querySelector(".withdraw-order-confirm");
-    if (!dialog) return null;
-    try {
-      const cs = window.getComputedStyle(dialog);
-      if (cs.display === "none" || cs.visibility === "hidden") return null;
-    } catch {
-      return null;
+    const isVisibleEl = (el) => {
+      if (!el) return false;
+      try {
+        const cs = window.getComputedStyle(el);
+        return cs.display !== "none" && cs.visibility !== "hidden";
+      } catch {
+        return false;
+      }
+    };
+
+    const extractFromDialog = (dialog, requireAgreeText) => {
+      if (!isVisibleEl(dialog)) return null;
+      const checkbox =
+        dialog.querySelector(".checkbox-wrapper input#checkbox") ||
+        dialog.querySelector('.checkbox-wrapper input[type="checkbox"]') ||
+        dialog.querySelector('input[type="checkbox"].checkbox') ||
+        dialog.querySelector('input[type="checkbox"]');
+      const checkboxWrapper =
+        dialog.querySelector(".checkbox-wrapper") || checkbox?.parentElement || null;
+      if (!checkbox) return null;
+      if (requireAgreeText) {
+        const wrapperText = normalizeStatusText(
+          checkboxWrapper?.textContent || dialog.textContent || ""
+        );
+        if (!wrapperText.includes("dong y") && !wrapperText.includes("agree")) {
+          return null;
+        }
+      }
+      const confirmBtn =
+        dialog.querySelector(".btns .btn.confirm") ||
+        Array.from(dialog.querySelectorAll(".btn")).find((el) => {
+          const t = normalizeStatusText(el.textContent || "").trim();
+          return t === "xac nhan" || t === "confirm";
+        });
+      const cancelBtn =
+        dialog.querySelector(".btns .btn.cancel") ||
+        Array.from(dialog.querySelectorAll(".btn")).find((el) => {
+          const t = normalizeStatusText(el.textContent || "").trim();
+          return t === "huy" || t === "cancel";
+        });
+      if (!confirmBtn) return null;
+      const textNorm = normalizeStatusText(confirmBtn.textContent || "").trim();
+      if (!textNorm.includes("xac nhan") && !textNorm.includes("confirm")) return null;
+      return { dialog, checkbox, checkboxWrapper, confirmBtn, cancelBtn };
+    };
+
+    const primaryDialog = document.querySelector(".withdraw-order-confirm");
+    const primaryMatch = extractFromDialog(primaryDialog, false);
+    if (primaryMatch) return primaryMatch;
+
+    // Resilient fallback for any sibling modal inside .mask-box .dialog-container (e.g. "Không nhận đơn đặt")
+    // Strictly requires BOTH a "đồng ý" checkbox AND a "Xác nhận" button!
+    const fallbackContainers = Array.from(
+      document.querySelectorAll(".mask-box .dialog-container > div, .mask-box .dialog-container")
+    );
+    for (const container of fallbackContainers) {
+      const m = extractFromDialog(container, true);
+      if (m) return m;
     }
-    const checkbox =
-      dialog.querySelector(".checkbox-wrapper input#checkbox") ||
-      dialog.querySelector('.checkbox-wrapper input[type="checkbox"]') ||
-      dialog.querySelector('input[type="checkbox"].checkbox');
-    const checkboxWrapper = dialog.querySelector(".checkbox-wrapper");
-    const confirmBtn =
-      dialog.querySelector(".btns .btn.confirm") ||
-      Array.from(dialog.querySelectorAll(".btn")).find((el) => {
-        const t = normalizeStatusText(el.textContent || "").trim();
-        return t === "xac nhan" || t === "confirm";
-      });
-    const cancelBtn = dialog.querySelector(".btns .btn.cancel");
-    if (!checkbox || !confirmBtn) return null;
-    const textNorm = normalizeStatusText(confirmBtn.textContent || "").trim();
-    if (!textNorm.includes("xac nhan") && !textNorm.includes("confirm")) return null;
-    return { dialog, checkbox, checkboxWrapper, confirmBtn, cancelBtn };
+    return null;
   }
 
   function findFollowUpPrimaryButton() {
@@ -1512,7 +1608,8 @@
   async function closeFollowUpConfirmModalIfOpen() {
     const cancelBtn =
       document.querySelector(".withdraw-follow-confirm .btns .btn.cancel") ||
-      document.querySelector(".withdraw-order-confirm .btns .btn.cancel");
+      document.querySelector(".withdraw-order-confirm .btns .btn.cancel") ||
+      document.querySelector(".mask-box .dialog-container .btns .btn.cancel");
     if (!cancelBtn) return;
     try {
       cancelBtn.click();
@@ -1522,7 +1619,8 @@
     await waitForCondition(
       () =>
         !document.querySelector(".withdraw-follow-confirm") &&
-        !document.querySelector(".withdraw-order-confirm"),
+        !document.querySelector(".withdraw-order-confirm") &&
+        !document.querySelector(".mask-box .dialog-container .btns .btn.cancel"),
       1500,
       50
     );
@@ -1783,30 +1881,34 @@
   }
 
   /**
-   * Confirms ONE "Chưa thanh toán" order via the exact verified flow:
-   *   1. Click card's "Chưa thanh toán" link -> #/withdrawOrderListDetail/agent/<id> ("Đơn đặt chưa nạp")
-   *   2. Verify detail status is "Đơn đặt chưa nạp" + primary button === "Xác nhận thanh toán"
-   *   3. Click "Xác nhận thanh toán" -> wait for .withdraw-order-confirm modal
-   *   4. Tick checkbox "Tôi đã đọc và đồng ý..." (input#checkbox) and verify checked === true
-   *   5. Click "Xác nhận" (.withdraw-order-confirm .btns .btn.confirm) -> wait for modal close
+   * Confirms ONE "Chưa thanh toán" (mode="unpaid") OR "Không nhận đơn đặt" (mode="unaccepted") order:
+   *   1. Click card link -> #/withdrawOrderListDetail/agent/<id>
+   *   2. Verify detail status matches unpaid/unaccepted + primary confirm button present
+   *   3. Click primary button ("Xác nhận thanh toán" / "Xác nhận") -> wait for agreement modal
+   *   4. Tick checkbox "Tôi đã đọc và đồng ý..." (input[type="checkbox"]) and verify checked === true
+   *   5. Click "Xác nhận" (.btns .btn.confirm) -> wait for modal close
    *   6. Always return cleanly to #/withdrawOrderList!
    * Strictly yields to any incoming withdrawal bill at every step before clicking final "Xác nhận".
    */
-  async function performUnpaidConfirmOnCard(card, shouldYield) {
+  async function performUnpaidConfirmOnCard(card, shouldYield, mode = "unpaid") {
     if (!card || !card.portalOrderKey || shouldYield() || !isOnWithdrawOrderListRoute()) {
       return { status: "aborted" };
     }
-    const payKey = `pay::${card.portalOrderKey}`;
-    if (serverClaimedFollowUpKeys.has(payKey) || isLocallyFollowUpCoolingDown(payKey)) {
+    const isUnaccepted = mode === "unaccepted";
+    const claimKey = isUnaccepted ? `unacc::${card.portalOrderKey}` : `pay::${card.portalOrderKey}`;
+    const actionType = isUnaccepted ? "confirm_unaccepted" : "confirm_payment";
+    const statusLabel = isUnaccepted ? "Không nhận đơn đặt" : "Chưa thanh toán";
+
+    if (serverClaimedFollowUpKeys.has(claimKey) || isLocallyFollowUpCoolingDown(claimKey)) {
       return { status: "skipped_locked" };
     }
 
     const lockRes = await sendBg({
       type: "ACQUIRE_BIGO_FOLLOWUP_LOCK",
-      portalOrderKey: payKey,
+      portalOrderKey: claimKey,
     });
     if (!lockRes?.ok || !lockRes.allowed) {
-      locallyAttemptedFollowUpKeys.set(payKey, Date.now());
+      locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
       return { status: "skipped_locked" };
     }
 
@@ -1821,28 +1923,31 @@
 
       const actionLink = card.cardEl?.querySelector(".footer-box a.action-btn") || card.cardEl;
       if (!actionLink) {
-        locallyAttemptedFollowUpKeys.set(payKey, Date.now());
+        locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
         return { status: "failed" };
       }
-      if (
-        actionLink.matches?.("a.action-btn") &&
-        !isPortalStatusUnpaidText(actionLink.textContent || "")
-      ) {
-        locallyAttemptedFollowUpKeys.set(payKey, Date.now());
-        return { status: "already_changed" };
+      if (actionLink.matches?.("a.action-btn")) {
+        const txt = actionLink.textContent || "";
+        const stillMatches = isUnaccepted
+          ? isPortalStatusUnacceptedText(txt)
+          : isPortalStatusUnpaidText(txt);
+        if (!stillMatches) {
+          locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
+          return { status: "already_changed" };
+        }
       }
 
       setStatus(
-        `⚡ Đơn ${card.bigoId} ($${card.usdAmount}) đang Chưa thanh toán — đang bấm "Xác nhận thanh toán"...`,
+        `⚡ Đơn ${card.bigoId} ($${card.usdAmount}) đang ${statusLabel} — đang bấm xác nhận...`,
         "warn"
       );
       actionLink.click();
 
-      // Wait for detail route + "Xác nhận thanh toán" primary button
+      // Wait for detail route + primary confirm button
       await waitForCondition(
         () =>
           shouldYield() ||
-          (isOnWithdrawOrderDetailRoute() && Boolean(findConfirmPaymentPrimaryButton())),
+          (isOnWithdrawOrderDetailRoute() && Boolean(findConfirmPaymentPrimaryButton(isUnaccepted))),
         6000,
         60
       );
@@ -1851,9 +1956,9 @@
         return { status: "aborted" };
       }
       if (!isOnWithdrawOrderDetailRoute()) {
-        locallyAttemptedFollowUpKeys.set(payKey, Date.now());
+        locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
         void callApi("/api/bigo/auto-followup/log", "POST", {
-          actionType: "confirm_payment",
+          actionType,
           bigoId: card.bigoId,
           usdAmount: card.usdAmount,
           beansAmount: card.beansAmount,
@@ -1861,7 +1966,7 @@
           portalOrderKey: card.portalOrderKey,
           portalNickname: card.nickname,
           succeeded: false,
-          detail: "Không mở được trang chi tiết đơn Chưa thanh toán",
+          detail: `Không mở được trang chi tiết đơn ${statusLabel}`,
         });
         return { status: "failed" };
       }
@@ -1871,18 +1976,18 @@
         return { status: "aborted" };
       }
 
-      // Safety check: detail page MUST still show "Đơn đặt chưa nạp" + "Xác nhận thanh toán"
-      if (!isDetailPageUnpaidOrder()) {
-        serverClaimedFollowUpKeys.add(payKey);
-        locallyAttemptedFollowUpKeys.set(payKey, Date.now());
+      // Safety check: detail page MUST still show unpaid / unaccepted status
+      if (!isDetailPageUnpaidOrUnacceptedOrder(isUnaccepted)) {
+        serverClaimedFollowUpKeys.add(claimKey);
+        locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
         return { status: "already_changed" };
       }
 
-      const payBtn = findConfirmPaymentPrimaryButton();
+      const payBtn = findConfirmPaymentPrimaryButton(isUnaccepted);
       if (!payBtn) {
-        locallyAttemptedFollowUpKeys.set(payKey, Date.now());
+        locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
         void callApi("/api/bigo/auto-followup/log", "POST", {
-          actionType: "confirm_payment",
+          actionType,
           bigoId: card.bigoId,
           usdAmount: card.usdAmount,
           beansAmount: card.beansAmount,
@@ -1890,14 +1995,14 @@
           portalOrderKey: card.portalOrderKey,
           portalNickname: card.nickname,
           succeeded: false,
-          detail: 'Không thấy nút "Xác nhận thanh toán" trên trang chi tiết',
+          detail: `Không thấy nút xác nhận trên trang chi tiết (${statusLabel})`,
         });
         return { status: "failed" };
       }
 
       payBtn.click();
 
-      // Wait for .withdraw-order-confirm confirmation dialog with checkbox + "Xác nhận"
+      // Wait for agreement confirmation dialog with checkbox + "Xác nhận"
       await waitForCondition(
         () => shouldYield() || Boolean(findPaymentConfirmModalElements()),
         5000,
@@ -1910,9 +2015,9 @@
 
       const modal = findPaymentConfirmModalElements();
       if (!modal) {
-        locallyAttemptedFollowUpKeys.set(payKey, Date.now());
+        locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
         void callApi("/api/bigo/auto-followup/log", "POST", {
-          actionType: "confirm_payment",
+          actionType,
           bigoId: card.bigoId,
           usdAmount: card.usdAmount,
           beansAmount: card.beansAmount,
@@ -1920,7 +2025,7 @@
           portalOrderKey: card.portalOrderKey,
           portalNickname: card.nickname,
           succeeded: false,
-          detail: 'Không thấy hộp thoại "Xác nhận thanh toán?"',
+          detail: `Không thấy hộp thoại đồng ý & Xác nhận (${statusLabel})`,
         });
         return { status: "failed" };
       }
@@ -1941,9 +2046,9 @@
         return { status: "aborted" };
       }
       if (!isCheckedNow()) {
-        locallyAttemptedFollowUpKeys.set(payKey, Date.now());
+        locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
         void callApi("/api/bigo/auto-followup/log", "POST", {
-          actionType: "confirm_payment",
+          actionType,
           bigoId: card.bigoId,
           usdAmount: card.usdAmount,
           beansAmount: card.beansAmount,
@@ -1963,13 +2068,13 @@
 
       modal.confirmBtn.click();
       confirmClicked = true;
-      serverClaimedFollowUpKeys.add(payKey);
-      locallyAttemptedFollowUpKeys.set(payKey, Date.now());
+      serverClaimedFollowUpKeys.add(claimKey);
+      locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
 
       // Wait cleanly for confirmation modal to close (API request sent!)
       await waitForCondition(
         () =>
-          !document.querySelector(".withdraw-order-confirm") ||
+          !findPaymentConfirmModalElements() ||
           !isOnWithdrawOrderDetailRoute() ||
           shouldYield(),
         5000,
@@ -1978,11 +2083,11 @@
       await sleepInterruptible(350, shouldYield);
 
       setStatus(
-        `✅ Đã tự bấm "Xác nhận thanh toán → Đồng ý → Xác nhận" cho ${card.bigoId} ($${card.usdAmount})!`,
+        `✅ Đã tự bấm xác nhận (${statusLabel}) → Đồng ý → Xác nhận cho ${card.bigoId} ($${card.usdAmount})!`,
         "ok"
       );
       void callApi("/api/bigo/auto-followup/log", "POST", {
-        actionType: "confirm_payment",
+        actionType,
         bigoId: card.bigoId,
         usdAmount: card.usdAmount,
         beansAmount: card.beansAmount,
@@ -1993,9 +2098,9 @@
       });
       return { status: "confirmed" };
     } catch (err) {
-      locallyAttemptedFollowUpKeys.set(payKey, Date.now());
+      locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
       void callApi("/api/bigo/auto-followup/log", "POST", {
-        actionType: "confirm_payment",
+        actionType,
         bigoId: card.bigoId,
         usdAmount: card.usdAmount,
         beansAmount: card.beansAmount,
@@ -2008,10 +2113,10 @@
       return { status: "failed" };
     } finally {
       if (abortedBeforeConfirm && !confirmClicked) {
-        locallyAttemptedFollowUpKeys.delete(payKey);
+        locallyAttemptedFollowUpKeys.delete(claimKey);
         void sendBg({
           type: "RELEASE_BIGO_FOLLOWUP_LOCK",
-          portalOrderKey: payKey,
+          portalOrderKey: claimKey,
         });
       }
       await returnToWithdrawOrderList(shouldYield).catch(() => undefined);
@@ -2021,6 +2126,7 @@
   /**
    * Fast idle pass for any currently visible actionable cards on #/withdrawOrderList:
    *  - "Chưa thanh toán" -> "Xác nhận thanh toán" -> tick "Tôi đã đọc và đồng ý" -> "Xác nhận"
+   *  - "Không nhận đơn đặt" -> "Xác nhận" -> tick "Tôi đã đọc và đồng ý" -> "Xác nhận"
    *  - "Chờ đánh giá chính thức" (>= autoFollowUpSince) -> "Từ mình theo dõi" -> "Xác nhận"
    * Re-queries DOM fresh after each order so Vue re-renders never cause stale element errors.
    */
@@ -2046,7 +2152,19 @@
           ? cards.find((c) => isCardEligibleForAutoConfirmUnpaid(c))
           : null;
         if (nextUnpaid) {
-          const res = await performUnpaidConfirmOnCard(nextUnpaid, shouldYield);
+          const res = await performUnpaidConfirmOnCard(nextUnpaid, shouldYield, "unpaid");
+          if (res.status === "aborted" || shouldYield()) break;
+          if (res.status === "confirmed") {
+            if (!(await sleepInterruptible(350, shouldYield))) break;
+          }
+          continue;
+        }
+
+        const nextUnaccepted = allowConfirmUnpaid
+          ? cards.find((c) => isCardEligibleForAutoConfirmUnaccepted(c))
+          : null;
+        if (nextUnaccepted) {
+          const res = await performUnpaidConfirmOnCard(nextUnaccepted, shouldYield, "unaccepted");
           if (res.status === "aborted" || shouldYield()) break;
           if (res.status === "confirmed") {
             if (!(await sleepInterruptible(350, shouldYield))) break;
@@ -2146,7 +2264,7 @@
       const unconfirmed = [];
       const completedKeys = [];
       const officialReviewKeys = [];
-      const unpaidConfirmKeys = [];
+      const unpaidConfirmTargets = []; // { portalOrderKey, mode: "unpaid" | "unaccepted" }
       for (const c of cards) {
         if (isPortalStatusUnconfirmedText(c.portalStatus)) {
           unconfirmed.push({
@@ -2161,7 +2279,9 @@
         } else if (isPortalStatusCompletedText(c.portalStatus)) {
           completedKeys.push(c.portalOrderKey);
         } else if (autoConfirmUnpaidEnabled && isCardEligibleForAutoConfirmUnpaid(c)) {
-          unpaidConfirmKeys.push(c.portalOrderKey);
+          unpaidConfirmTargets.push({ portalOrderKey: c.portalOrderKey, mode: "unpaid" });
+        } else if (autoConfirmUnpaidEnabled && isCardEligibleForAutoConfirmUnaccepted(c)) {
+          unpaidConfirmTargets.push({ portalOrderKey: c.portalOrderKey, mode: "unaccepted" });
         } else if (autoFollowUpEnabled && isCardEligibleForAutoFollowUp(c)) {
           officialReviewKeys.push(c.portalOrderKey);
         }
@@ -2248,16 +2368,18 @@
         }
       }
 
-      // Phase 3a: Auto-confirm any "Chưa thanh toán" cards discovered in this month (3–5+ days back or previous month!)
-      if (autoConfirmUnpaidEnabled && unpaidConfirmKeys.length > 0 && !shouldYield()) {
-        for (const targetKey of unpaidConfirmKeys.slice(0, 12)) {
+      // Phase 3a: Auto-confirm any "Chưa thanh toán" & "Không nhận đơn đặt" cards discovered in this month (3–5+ days back or previous month!)
+      if (autoConfirmUnpaidEnabled && unpaidConfirmTargets.length > 0 && !shouldYield()) {
+        for (const item of unpaidConfirmTargets.slice(0, 12)) {
           if (shouldYield()) break;
           if (!isPortalOnMonth(targetYear, targetMonth)) {
             const okM = await switchPortalToMonth(targetYear, targetMonth, shouldYield);
             if (!okM || shouldYield()) break;
           }
+          const statusMatcher =
+            item.mode === "unaccepted" ? isPortalStatusUnacceptedText : isPortalStatusUnpaidText;
           let freshCard = parseWithdrawCards().find(
-            (c) => c.portalOrderKey === targetKey && isPortalStatusUnpaidText(c.portalStatus)
+            (c) => c.portalOrderKey === item.portalOrderKey && statusMatcher(c.portalStatus)
           );
           for (let s = 0; !freshCard && s < maxScrollSteps && !shouldYield(); s++) {
             const prevLen = parseWithdrawCards().length;
@@ -2269,12 +2391,12 @@
             );
             const curList = parseWithdrawCards();
             freshCard = curList.find(
-              (c) => c.portalOrderKey === targetKey && isPortalStatusUnpaidText(c.portalStatus)
+              (c) => c.portalOrderKey === item.portalOrderKey && statusMatcher(c.portalStatus)
             );
             if (curList.length === prevLen) break;
           }
           if (!freshCard || shouldYield()) continue;
-          const res = await performUnpaidConfirmOnCard(freshCard, shouldYield);
+          const res = await performUnpaidConfirmOnCard(freshCard, shouldYield, item.mode);
           if (res.status === "aborted" || shouldYield()) break;
         }
       }
@@ -2507,7 +2629,9 @@
         const visibleCards = parseWithdrawCards();
         const hasActionable = visibleCards.some(
           (c) =>
-            (autoConfirmUnpaidEnabled && isCardEligibleForAutoConfirmUnpaid(c)) ||
+            (autoConfirmUnpaidEnabled &&
+              (isCardEligibleForAutoConfirmUnpaid(c) ||
+                isCardEligibleForAutoConfirmUnaccepted(c))) ||
             (autoFollowUpEnabled && isCardEligibleForAutoFollowUp(c))
         );
         if (hasActionable) {
