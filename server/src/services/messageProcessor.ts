@@ -812,6 +812,7 @@ export class MessageProcessor {
       cmd.type === "check_bigo_unconfirmed" ||
       cmd.type === "toggle_bigo_unconfirmed_reminder" ||
       cmd.type === "toggle_bigo_auto_followup" ||
+      cmd.type === "toggle_bigo_auto_confirm_unpaid" ||
       (cmd.type === "set_po_rate" && !isPoOpenCommand) ||
       (cmd.type === "add_po" && !isPoOpenCommand) ||
       cmd.type === "set_bean_rate" ||
@@ -1068,6 +1069,23 @@ export class MessageProcessor {
           replyText: updated.autoFollowUpOfficialReview
             ? `✅ Đã BẬT tự động bấm "Từ mình theo dõi → Xác nhận" cho mọi đơn "Chờ đánh giá chính thức" trên bigo.tv (chỉ chạy lúc rảnh bill rút đậu).`
             : `⏸️ Đã TẮT tự động bấm "Từ mình theo dõi → Xác nhận" trên bigo.tv.`,
+        };
+      }
+
+      case "toggle_bigo_auto_confirm_unpaid": {
+        const updated = this.config.updateBigoUnconfirmedReminderConfig({
+          autoConfirmUnpaidOrder: cmd.enabled,
+        });
+        this.ledger.addLog(
+          "info",
+          "bigo.unconfirmed_config_updated",
+          `${ctx.senderName} ${updated.autoConfirmUnpaidOrder ? "BẬT" : "TẮT"} tự bấm "Xác nhận thanh toán → Tôi đã đọc và đồng ý → Xác nhận" cho đơn Chưa thanh toán.`,
+          ctx.group.id
+        );
+        return {
+          replyText: updated.autoConfirmUnpaidOrder
+            ? `✅ Đã BẬT tự động bấm "Xác nhận thanh toán → Tôi đã đọc và đồng ý → Xác nhận" cho đơn "Chưa thanh toán" trên bigo.tv (chỉ chạy lúc rảnh bill rút đậu).`
+            : `⏸️ Đã TẮT tự động xác nhận thanh toán cho đơn "Chưa thanh toán" trên bigo.tv.`,
         };
       }
 

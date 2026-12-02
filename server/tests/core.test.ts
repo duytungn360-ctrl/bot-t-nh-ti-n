@@ -5884,6 +5884,68 @@ test("Bigo official-review auto-follow-up config, Owner toggle, and audit loggin
     assert.ok(onRes.replyText?.includes("BẬT"));
     assert.equal(config.getBigoUnconfirmedReminderConfig().autoFollowUpOfficialReview, true);
     assert.equal(bigo.getUnconfirmedScanHint().autoFollowUpOfficialReview, true);
+
+    // Stage 2 ("Chưa thanh toán"): autoConfirmUnpaidOrder default ON, separate "pay::" SQLite namespace
+    // so an order claimed in Stage 1 ("newidol1|139.00|...") is NEVER blocked when it becomes "Chưa thanh toán"!
+    assert.equal(config.getBigoUnconfirmedReminderConfig().autoConfirmUnpaidOrder, true);
+    assert.equal(bigo.getUnconfirmedScanHint().autoConfirmUnpaidOrder, true);
+    assert.equal(bigo.getUnconfirmedScanHint().lastAutoPayConfirmAt, null);
+    assert.equal(
+      bigo
+        .getUnconfirmedScanHint()
+        .claimedFollowUpKeys.includes("pay::newidol1|139.00|2026-12-02 20:45:00"),
+      false
+    );
+
+    bigo.recordAutoFollowUpResult({
+      actionType: "confirm_payment",
+      bigoId: "Kieubao1202",
+      usdAmount: 104,
+      beansAmount: 21840,
+      orderTime: "2026-12-02 22:21:37",
+      portalOrderKey: "kieubao1202|104.00|2026-12-02 22:21:37",
+      portalNickname: "Miu Sữa",
+      succeeded: true,
+    });
+    assert.ok(bigo.getUnconfirmedScanHint().lastAutoPayConfirmAt);
+    assert.ok(
+      bigo
+        .getUnconfirmedScanHint()
+        .claimedFollowUpKeys.includes("pay::kieubao1202|104.00|2026-12-02 22:21:37")
+    );
+    assert.ok(
+      ledger
+        .listLogs(10)
+        .some((l) => l.event === "bigo.auto_confirm_payment_done" && l.message.includes("Kieubao1202"))
+    );
+
+    // Owner-only toggle for autoConfirmUnpaidOrder
+    const deniedPay = await processor.handleTextMessage({
+      group,
+      senderZaloId: "u-guest",
+      senderName: "Khách",
+      text: "@Bot tắt xác nhận thanh toán",
+    });
+    assert.equal(deniedPay.unauthorized, true);
+    assert.equal(config.getBigoUnconfirmedReminderConfig().autoConfirmUnpaidOrder, true);
+
+    const offPay = await processor.handleTextMessage({
+      group,
+      senderZaloId: "u-tung",
+      senderName: "Nguyễn Duy Tùng",
+      text: "@Bot tắt xác nhận thanh toán",
+    });
+    assert.ok(offPay.replyText?.includes("TẮT"));
+    assert.equal(config.getBigoUnconfirmedReminderConfig().autoConfirmUnpaidOrder, false);
+
+    const onPay = await processor.handleTextMessage({
+      group,
+      senderZaloId: "u-tung",
+      senderName: "Nguyễn Duy Tùng",
+      text: "@Bot bật xác nhận thanh toán",
+    });
+    assert.ok(onPay.replyText?.includes("BẬT"));
+    assert.equal(config.getBigoUnconfirmedReminderConfig().autoConfirmUnpaidOrder, true);
   } finally {
     db.close();
     fs.rmSync(tempUploads, { recursive: true, force: true });

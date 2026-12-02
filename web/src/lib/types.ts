@@ -97,6 +97,7 @@ export interface BigoUnconfirmedReminder {
 export interface BigoUnconfirmedReminderConfig {
   enabled: boolean;
   autoFollowUpOfficialReview: boolean;
+  autoConfirmUnpaidOrder?: boolean;
   autoFollowUpSince?: string;
   firstDelayMinutes: number;
   repeatIntervalMinutes: number;
@@ -129,6 +130,7 @@ export interface BigoDashboardData {
   unconfirmedScanHint?: {
     reminderEnabled: boolean;
     autoFollowUpOfficialReview?: boolean;
+    autoConfirmUnpaidOrder?: boolean;
     autoFollowUpSince?: string;
     claimedFollowUpKeys?: string[];
     withinQuietHours: boolean;
@@ -137,6 +139,7 @@ export interface BigoDashboardData {
     hasPrevMonthPending?: boolean;
     lastSyncAt: string | null;
     lastAutoFollowUpAt?: string | null;
+    lastAutoPayConfirmAt?: string | null;
     pendingQueueCount: number;
   };
 }

@@ -31,6 +31,7 @@ const KEY_VIETQR_DEFAULT_NOTE = "vietqr_default_note";
 export const DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG: BigoUnconfirmedReminderConfig = {
   enabled: true,
   autoFollowUpOfficialReview: true,
+  autoConfirmUnpaidOrder: true,
   autoFollowUpSince: "2026-12-02 20:36:00",
   firstDelayMinutes: 120,
   repeatIntervalMinutes: 360,
@@ -323,6 +324,10 @@ export class ConfigService {
           typeof p.autoFollowUpOfficialReview === "boolean"
             ? p.autoFollowUpOfficialReview
             : DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG.autoFollowUpOfficialReview,
+        autoConfirmUnpaidOrder:
+          typeof p.autoConfirmUnpaidOrder === "boolean"
+            ? p.autoConfirmUnpaidOrder
+            : DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG.autoConfirmUnpaidOrder,
         autoFollowUpSince:
           typeof p.autoFollowUpSince === "string" &&
           /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?$/.test(p.autoFollowUpSince.trim())
@@ -377,6 +382,10 @@ export class ConfigService {
         patch.autoFollowUpOfficialReview !== undefined
           ? Boolean(patch.autoFollowUpOfficialReview)
           : cur.autoFollowUpOfficialReview,
+      autoConfirmUnpaidOrder:
+        patch.autoConfirmUnpaidOrder !== undefined
+          ? Boolean(patch.autoConfirmUnpaidOrder)
+          : cur.autoConfirmUnpaidOrder,
       autoFollowUpSince:
         typeof patch.autoFollowUpSince === "string" &&
         /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?$/.test(patch.autoFollowUpSince.trim())

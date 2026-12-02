@@ -179,6 +179,7 @@ export class BigoService {
   private lastUnconfirmedSyncAtMs = 0;
   private manualUnconfirmedScanRequestedAtMs = 0;
   private lastAutoFollowUpAtMs = 0;
+  private lastAutoPayConfirmAtMs = 0;
   private readonly pendingVerifyWaiters = new Set<() => void>();
   private readonly unconfirmedQueueWaiters = new Set<() => void>();
 
@@ -1720,6 +1721,7 @@ export class BigoService {
   }
 
   public recordAutoFollowUpResult(params: {
+    actionType?: "official_review" | "confirm_payment";
     bigoId: string;
     usdAmount: number;
     beansAmount?: number | null;
@@ -1730,11 +1732,12 @@ export class BigoService {
     alreadyClaimed?: boolean;
     detail?: string | null;
   }): void {
+    const actionType = params.actionType === "confirm_payment" ? "confirm_payment" : "official_review";
     const cleanId = String(params.bigoId || "").trim();
     const usd = Number(params.usdAmount || 0);
     const timePart = params.orderTime?.trim() ? ` • ${params.orderTime.trim()}` : "";
     const nickPart = params.portalNickname?.trim() ? ` (${params.portalNickname.trim()})` : "";
-    const key =
+    const baseKey =
       params.portalOrderKey?.trim() ||
       buildBigoPortalOrderKey({
         bigoId: cleanId,
@@ -1742,10 +1745,46 @@ export class BigoService {
         orderTime: params.orderTime,
         beansAmount: params.beansAmount,
       });
+    // Namespace payment-confirm claims as "pay::<key>" so an order that transitions from
+    // "Chờ đánh giá chính thức" -> "Chưa thanh toán" is NEVER blocked by its Stage 1 claim!
+    const dbKey =
+      actionType === "confirm_payment"
+        ? baseKey && !baseKey.startsWith("pay::")
+          ? `pay::${baseKey}`
+          : baseKey
+        : baseKey;
     const nowIso = new Date().toISOString();
 
+    if (actionType === "confirm_payment") {
+      if (params.succeeded) {
+        this.lastAutoPayConfirmAtMs = Date.now();
+        if (dbKey) {
+          this.db
+            .prepare(
+              `INSERT INTO bigo_official_review_claims (
+                portal_order_key, bigo_id, usd_amount, order_time, status, claimed_at
+              ) VALUES (?, ?, ?, ?, 'payment_confirmed', ?)
+              ON CONFLICT(portal_order_key) DO UPDATE SET status = 'payment_confirmed', claimed_at = excluded.claimed_at`
+            )
+            .run(dbKey, cleanId, usd, params.orderTime?.trim() || null, nowIso);
+        }
+        this.ledger.addLog(
+          "info",
+          "bigo.auto_confirm_payment_done",
+          `Đã tự bấm "Xác nhận thanh toán → Tôi đã đọc và đồng ý → Xác nhận" cho đơn Chưa thanh toán: ${cleanId}${nickPart} — $${formatUsdAmount(usd)}${timePart}`
+        );
+      } else {
+        this.ledger.addLog(
+          "warn",
+          "bigo.auto_confirm_payment_failed",
+          `Chưa bấm được "Xác nhận thanh toán" cho ${cleanId}${nickPart} ($${formatUsdAmount(usd)}${timePart}): ${params.detail?.trim() || "chưa rõ nguyên nhân"}`
+        );
+      }
+      return;
+    }
+
     if (params.alreadyClaimed) {
-      if (key) {
+      if (dbKey) {
         this.db
           .prepare(
             `INSERT INTO bigo_official_review_claims (
@@ -1753,7 +1792,7 @@ export class BigoService {
             ) VALUES (?, ?, ?, ?, 'already_claimed', ?)
             ON CONFLICT(portal_order_key) DO UPDATE SET status = 'already_claimed', claimed_at = excluded.claimed_at`
           )
-          .run(key, cleanId, usd, params.orderTime?.trim() || null, nowIso);
+          .run(dbKey, cleanId, usd, params.orderTime?.trim() || null, nowIso);
       }
       this.ledger.addLog(
         "info",
@@ -1765,7 +1804,7 @@ export class BigoService {
 
     if (params.succeeded) {
       this.lastAutoFollowUpAtMs = Date.now();
-      if (key) {
+      if (dbKey) {
         this.db
           .prepare(
             `INSERT INTO bigo_official_review_claims (
@@ -1773,7 +1812,7 @@ export class BigoService {
             ) VALUES (?, ?, ?, ?, 'claimed', ?)
             ON CONFLICT(portal_order_key) DO UPDATE SET status = 'claimed', claimed_at = excluded.claimed_at`
           )
-          .run(key, cleanId, usd, params.orderTime?.trim() || null, nowIso);
+          .run(dbKey, cleanId, usd, params.orderTime?.trim() || null, nowIso);
       }
       this.ledger.addLog(
         "info",
@@ -1805,6 +1844,7 @@ export class BigoService {
   public getUnconfirmedScanHint(nowDate = new Date()): {
     reminderEnabled: boolean;
     autoFollowUpOfficialReview: boolean;
+    autoConfirmUnpaidOrder: boolean;
     autoFollowUpSince: string;
     claimedFollowUpKeys: string[];
     withinQuietHours: boolean;
@@ -1813,6 +1853,7 @@ export class BigoService {
     hasPrevMonthPending: boolean;
     lastSyncAt: string | null;
     lastAutoFollowUpAt: string | null;
+    lastAutoPayConfirmAt: string | null;
     pendingQueueCount: number;
   } {
     const cfg = this.config.getBigoUnconfirmedReminderConfig();
@@ -1840,6 +1881,7 @@ export class BigoService {
     return {
       reminderEnabled: cfg.enabled,
       autoFollowUpOfficialReview: cfg.autoFollowUpOfficialReview,
+      autoConfirmUnpaidOrder: cfg.autoConfirmUnpaidOrder,
       autoFollowUpSince: cfg.autoFollowUpSince,
       claimedFollowUpKeys: this.listClaimedFollowUpKeys(45),
       withinQuietHours: isWithinQuietHours(nowDate, cfg),
@@ -1853,6 +1895,10 @@ export class BigoService {
       lastAutoFollowUpAt:
         this.lastAutoFollowUpAtMs > 0
           ? new Date(this.lastAutoFollowUpAtMs).toISOString()
+          : null,
+      lastAutoPayConfirmAt:
+        this.lastAutoPayConfirmAtMs > 0
+          ? new Date(this.lastAutoPayConfirmAtMs).toISOString()
           : null,
       pendingQueueCount: Number(queueRow?.cnt ?? 0),
     };

@@ -1132,6 +1132,7 @@ export function createApiRouter(deps: {
       const schema = z.object({
         enabled: z.boolean().optional(),
         autoFollowUpOfficialReview: z.boolean().optional(),
+        autoConfirmUnpaidOrder: z.boolean().optional(),
         autoFollowUpSince: z
           .string()
           .regex(/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?$/)
@@ -1150,7 +1151,7 @@ export function createApiRouter(deps: {
       ledger.addLog(
         "info",
         "bigo.unconfirmed_config_updated",
-        `Cập nhật cấu hình tự động Bigo (Nhắc xác nhận: ${updated.enabled ? "BẬT" : "TẮT"}, Tự theo dõi Chờ đánh giá: ${updated.autoFollowUpOfficialReview ? "BẬT" : "TẮT"}, lần 1 sau ${updated.firstDelayMinutes}p, lặp ${updated.repeatIntervalMinutes}p, tối đa ${updated.maxReminders} lần).`
+        `Cập nhật cấu hình tự động Bigo (Nhắc xác nhận: ${updated.enabled ? "BẬT" : "TẮT"}, Tự theo dõi: ${updated.autoFollowUpOfficialReview ? "BẬT" : "TẮT"}, Tự xác nhận thanh toán: ${updated.autoConfirmUnpaidOrder ? "BẬT" : "TẮT"}, lần 1 sau ${updated.firstDelayMinutes}p, lặp ${updated.repeatIntervalMinutes}p, tối đa ${updated.maxReminders} lần).`
       );
       res.json({ config: updated });
     } catch (err) {
@@ -1410,6 +1411,7 @@ export function createApiRouter(deps: {
   router.post("/bigo/auto-followup/log", requireBridgeToken, (req, res) => {
     try {
       const schema = z.object({
+        actionType: z.enum(["official_review", "confirm_payment"]).optional(),
         bigoId: z.string().min(1),
         usdAmount: z.number().nonnegative(),
         beansAmount: z.number().nullable().optional(),

@@ -96,9 +96,10 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
 
   const [actingOrderId, setActingOrderId] = useState<string | null>(null);
 
-  // Unconfirmed order auto-reminder & official-review auto-follow-up settings
+  // Unconfirmed order auto-reminder & official-review / unpaid auto-confirm settings
   const [remEnabled, setRemEnabled] = useState(true);
   const [remAutoFollowUp, setRemAutoFollowUp] = useState(true);
+  const [remAutoConfirmUnpaid, setRemAutoConfirmUnpaid] = useState(true);
   const [remAutoFollowUpSince, setRemAutoFollowUpSince] = useState("2026-12-02 20:36:00");
   const [remFirstDelay, setRemFirstDelay] = useState("120");
   const [remRepeatInterval, setRemRepeatInterval] = useState("360");
@@ -147,6 +148,7 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
           lastSyncedRemKeyRef.current = remKey;
           setRemEnabled(res.unconfirmedReminderConfig.enabled);
           setRemAutoFollowUp(res.unconfirmedReminderConfig.autoFollowUpOfficialReview !== false);
+          setRemAutoConfirmUnpaid(res.unconfirmedReminderConfig.autoConfirmUnpaidOrder !== false);
           if (res.unconfirmedReminderConfig.autoFollowUpSince) {
             setRemAutoFollowUpSince(res.unconfirmedReminderConfig.autoFollowUpSince);
           }
@@ -391,6 +393,7 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
       await api.updateBigoUnconfirmedConfig({
         enabled: remEnabled,
         autoFollowUpOfficialReview: remAutoFollowUp,
+        autoConfirmUnpaidOrder: remAutoConfirmUnpaid,
         autoFollowUpSince: remAutoFollowUpSince.trim() || undefined,
         firstDelayMinutes: Math.round(firstMin),
         repeatIntervalMinutes: Math.round(repeatMin),
@@ -999,6 +1002,26 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
               >
                 Đặt mốc từ bây giờ
               </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-emerald-950">
+                <input
+                  type="checkbox"
+                  checked={remAutoConfirmUnpaid}
+                  onChange={(e) => {
+                    remDirtyRef.current = true;
+                    setRemAutoConfirmUnpaid(e.target.checked);
+                  }}
+                  className="h-4 w-4 rounded border-emerald-300 text-emerald-600 focus:ring-emerald-500"
+                />
+                Tự bấm &ldquo;Xác nhận thanh toán → Tôi đã đọc và đồng ý → Xác nhận&rdquo; với đơn &ldquo;Chưa thanh toán&rdquo;
+              </label>
+              {data?.unconfirmedScanHint?.lastAutoPayConfirmAt && (
+                <span className="text-[11px] text-emerald-700">
+                  Xác nhận gần nhất: {formatDateTime(data.unconfirmedScanHint.lastAutoPayConfirmAt)}
+                </span>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
