@@ -1091,15 +1091,37 @@ export function parseDapThuMessage(
   return null;
 }
 
+function parseNapTikQtyToken(rawToken: string): number | null {
+  let tok = stripDiacritics(rawToken).toLowerCase().trim();
+  if (!tok) return null;
+  // Allow optional trailing "xu" (e.g. "10345 xu" / "10345xu")
+  tok = tok.replace(/\s*xu$/i, "").trim();
+  if (!tok || /\s/.test(tok)) return null;
+  if (/^[+-]/.test(tok)) return null;
+  if (/^0\d+/.test(tok)) return null; // reject phone numbers / STKs (while allowing "0.5k" / "0,5k")
+  if (/(?:kc|vnd|d|tr|trieu|\$|do|usd)$/i.test(tok)) return null;
+
+  // Accepts BOTH "k" shorthand ("10k", "2.5k", "2,5k", "10k5") AND plain/thousands-separated xu integers ("10345", "10.345", "10,345")
+  const isValidShape =
+    /^(?:\d+(?:[.,]\d+)?k|\d+k\d+)$/i.test(tok) ||
+    /^\d{1,3}(?:[.,]\d{3})+$/.test(tok) ||
+    /^\d+$/.test(tok);
+  if (!isValidShape) return null;
+
+  const qty = parseVietnameseNumber(tok);
+  if (qty === null || qty <= 0 || qty > 100_000_000) return null;
+  return qty;
+}
+
 /**
  * Strictly parses the 2-line Nạp xu Tik message:
- *   Tik
- *   10k
+ *   Tik        or   Tik
+ *   10k             10345
  * Rules:
- *  - MUST have exactly 2 non-empty lines (1-line "Tik 10k" is strictly rejected).
+ *  - MUST have exactly 2 non-empty lines (1-line "Tik 10k" or "Tik 10345" is strictly rejected).
  *  - Line 1 MUST be "Tik" (or "Tick", case-insensitive).
- *  - Line 2 MUST be a quantity with mandatory "k" suffix (e.g. "10k", "2.5k", "2,5k", "10k5", "100K").
- *    Bare numbers like "10000" without "k" are strictly rejected!
+ *  - Line 2 accepts BOTH "k" shorthand ("10k", "2.5k", "10k5") AND plain xu integers ("10345", "10.345", "10,345", "10345 xu").
+ *    (Unlike Đập thụ, line 1 is strictly "Tik" so plain xu integers are 100% safe!)
  */
 export function parseNapTikMessage(rawText: string): { tikAmount: number } | null {
   if (!rawText || !rawText.trim()) return null;
@@ -1114,8 +1136,8 @@ export function parseNapTikMessage(rawText: string): { tikAmount: number } | nul
   const line1 = stripDiacritics(lines[0]).toLowerCase().trim();
   if (!/^(?:tik|tick)$/.test(line1)) return null;
 
-  const qtyInfo = parseDapThuQtyToken(lines[1]);
-  if (!qtyInfo) return null;
+  const tikAmount = parseNapTikQtyToken(lines[1]);
+  if (tikAmount === null) return null;
 
-  return { tikAmount: qtyInfo.qty };
+  return { tikAmount };
 }

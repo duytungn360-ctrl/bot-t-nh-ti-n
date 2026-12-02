@@ -5168,20 +5168,26 @@ test("Bigo 2nd confirmation bill protection: all 5 set-difference cases + polite
 });
 
 test("Nạp xu Tik: strict 2-line Tik\\n10k syntax, CTV/🫘 debit mode (-), ✅ Nạp Tik 277 credit mode (+) + ADM CK payback, anti-Đập-thụ collision", async () => {
-  // 1. Strict parser checks
+  // 1. Strict parser checks (supports BOTH 'k' suffix AND plain exact xu integers like 10345!)
   assert.deepEqual(parseNapTikMessage("Tik\n10k"), { tikAmount: 10_000 });
   assert.deepEqual(parseNapTikMessage("tik\n2.5k"), { tikAmount: 2_500 });
   assert.deepEqual(parseNapTikMessage("TIK\n10k5"), { tikAmount: 10_500 });
   assert.deepEqual(parseNapTikMessage("Tick\n100K"), { tikAmount: 100_000 });
-  // Must have newline & mandatory 'k' suffix!
+  assert.deepEqual(parseNapTikMessage("Tik\n10345"), { tikAmount: 10_345 });
+  assert.deepEqual(parseNapTikMessage("Tik\n10.345"), { tikAmount: 10_345 });
+  assert.deepEqual(parseNapTikMessage("Tik\n10,345"), { tikAmount: 10_345 });
+  assert.deepEqual(parseNapTikMessage("Tik\n10345 xu"), { tikAmount: 10_345 });
+  // Must have newline; rejects phone/STK numbers & wrong suffixes!
   assert.equal(parseNapTikMessage("Tik 10k"), null);
-  assert.equal(parseNapTikMessage("Tik\n10000"), null);
+  assert.equal(parseNapTikMessage("Tik 10345"), null);
+  assert.equal(parseNapTikMessage("Tik\n0917737282"), null);
   assert.equal(parseNapTikMessage("Tik\n10kc"), null);
   assert.equal(parseNapTikMessage("Mua Tik\n10k"), null);
   assert.equal(parseNapTikMessage("Tik\n10k 283.5"), null);
-  // MUST NEVER collide with Đập thụ!
+  // MUST NEVER collide with Đập thụ (and Đập thụ STILL requires mandatory 'k')!
   assert.equal(parseDapThuMessage("Tik\n10k"), null);
   assert.equal(parseDapThuMessage("tick\n10k"), null);
+  assert.equal(parseDapThuMessage("ID: 755695921\n80000"), null);
 
   // Command parser checks
   assert.deepEqual(parseCtvCommand("@bot rate tik 283.5"), {
@@ -5298,6 +5304,19 @@ test("Nạp xu Tik: strict 2-line Tik\\n10k syntax, CTV/🫘 debit mode (-), ✅
       "Nạp Tik 10.000*283.5=2.835.000 VNĐ\nCòn Nợ: -2.835.000 VNĐ"
     );
     assert.equal(ledger.getCurrentBalance(ctvGroup.id), -2_835_000);
+
+    // Exact xu integer WITHOUT 'k' ("Tik\n10345") works identically! (10,345 * 283.5 = 2,932,807.5 -> 2,932,808)
+    const admTikExact = await processor.handleTextMessage({
+      group: ledger.getGroupById(ctvGroup.id)!,
+      senderZaloId: "u-tung",
+      senderName: "Nguyễn Duy Tùng",
+      text: "Tik\n10345",
+    });
+    assert.equal(
+      admTikExact.replyText,
+      "Nạp Tik 10.345*283.5=2.932.808 VNĐ\nCòn Nợ: -5.767.808 VNĐ"
+    );
+    assert.equal(ledger.getCurrentBalance(ctvGroup.id), -5_767_808);
 
     // Part 1B (🫘 group with BOTH thuRate=320 AND tikRate=283.5):
     // Seed +5,000,000 credit balance; ADM sends "Tik\n10k" -> deducts -2,835,000 (NOT Đập thụ +3,200,000!)

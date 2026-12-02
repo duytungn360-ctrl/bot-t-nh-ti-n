@@ -614,7 +614,7 @@ export class MessageProcessor {
       const bankHandled = await this.handleBeanGroupBankMessages(ctx, isAdmin);
       if (bankHandled) return bankHandled;
 
-      // "Nạp xu Tik" strict 2-line calculation (`Tik\n10k`, mandatory "k" suffix):
+      // "Nạp xu Tik" strict 2-line calculation (`Tik\n10k` or `Tik\n10345` without "k"):
       //  - Runs BEFORE Đập thụ so `Tik\n10k` is NEVER hijacked by Đập thụ in 🫘/Thụ groups!
       //  - tikMode === "debit" (default for CTV & 🫘 groups): ADM nạp xu Tik cho khách -> CHỈ ADM nhắn mới tính âm (- tiền, khách nợ thêm)!
       //  - tikMode === "credit" (default for "✅ Nạp Tik ..." groups): Anh nhập xu Tik từ đầu mối -> khách (hoặc ADM) nhắn tính dương (+ Dư), ADM CK trừ vào Dư!
