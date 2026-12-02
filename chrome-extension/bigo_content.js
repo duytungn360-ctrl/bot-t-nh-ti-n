@@ -7,7 +7,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.13";
+  const SCRIPT_VERSION = "2.8.14";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -401,6 +401,8 @@
       if (startText && endText) {
         return {
           text: `${startText} ~ ${endText}`,
+          startText,
+          endText,
           startMs: parsePortalFilterDateMs(startText, false),
           endMs: parsePortalFilterDateMs(endText, true),
         };
@@ -409,7 +411,207 @@
     const raw = (document.querySelector("header.select-date .date-picker")?.textContent || "")
       .replace(/\s+/g, " ")
       .trim();
-    return { text: raw, startMs: null, endMs: null };
+    return { text: raw, startText: "", endText: "", startMs: null, endMs: null };
+  }
+
+  function pad2(n) {
+    return String(n).padStart(2, "0");
+  }
+
+  function getCalendarMonthRange(year, month) {
+    const lastDay = new Date(year, month, 0).getDate();
+    return {
+      year,
+      month,
+      startDay: 1,
+      endDay: lastDay,
+      startText: `${year}.${pad2(month)}.01`,
+      endText: `${year}.${pad2(month)}.${pad2(lastDay)}`,
+    };
+  }
+
+  function getCurrentCalendarMonth(nowDate = new Date()) {
+    return getCalendarMonthRange(nowDate.getFullYear(), nowDate.getMonth() + 1);
+  }
+
+  function getPreviousCalendarMonth(nowDate = new Date()) {
+    const y = nowDate.getFullYear();
+    const m = nowDate.getMonth() + 1;
+    return m === 1 ? getCalendarMonthRange(y - 1, 12) : getCalendarMonthRange(y, m - 1);
+  }
+
+  function extractOrderYearMonth(rawOrderTime) {
+    const m = String(rawOrderTime || "")
+      .trim()
+      .match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
+    if (!m) return null;
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    if (!Number.isFinite(year) || !Number.isFinite(month) || month < 1 || month > 12) return null;
+    return { year, month };
+  }
+
+  function isPortalOnMonth(year, month) {
+    const range = readPortalDateRange();
+    const prefix = `${year}.${pad2(month)}.`;
+    return range.startText.startsWith(prefix) && range.endText.startsWith(prefix);
+  }
+
+  function getOpenDatePickerModal() {
+    const modal = document.querySelector("header.select-date .date-picker.picker > .picker");
+    if (!modal) return null;
+    try {
+      const cs = window.getComputedStyle(modal);
+      if (cs.display === "none" || cs.visibility === "hidden") return null;
+      if (modal.getBoundingClientRect().height < 40) return null;
+    } catch {
+      return null;
+    }
+    return modal;
+  }
+
+  async function closeDatePickerIfOpen() {
+    const modal = getOpenDatePickerModal();
+    if (!modal) return;
+    const cancelBtn = modal.querySelector(".picker-choose > span.cancel");
+    if (cancelBtn) {
+      cancelBtn.click();
+      await waitForCondition(() => !getOpenDatePickerModal(), 1500, 50);
+    }
+  }
+
+  async function pickSingleDateWheel(spanIndex, year, month, day, shouldAbort = () => false) {
+    const expectedText = `${year}.${pad2(month)}.${pad2(day)}`;
+    const spans = Array.from(
+      document.querySelectorAll("header.select-date .date-picker.picker > span.date")
+    );
+    if (spans.length < 2) return false;
+    if ((spans[spanIndex].textContent || "").trim() === expectedText) return true;
+    if (shouldAbort()) return false;
+
+    await closeDatePickerIfOpen();
+    spans[spanIndex].click();
+
+    const opened = await waitForCondition(
+      () => Boolean(getOpenDatePickerModal()) || shouldAbort(),
+      2000,
+      50
+    );
+    if (!opened || shouldAbort()) {
+      await closeDatePickerIfOpen();
+      return false;
+    }
+
+    const clickWheelText = (wheelIndex, targetText) => {
+      const modal = getOpenDatePickerModal();
+      if (!modal) return false;
+      const wheels = Array.from(modal.querySelectorAll(".wheel-wrapper > .wheel"));
+      const wheel = wheels[wheelIndex];
+      if (!wheel) return false;
+      const items = Array.from(wheel.querySelectorAll("ul.wheel-scroll > li.wheel-item"));
+      const hit = items.find((li) => (li.textContent || "").trim() === String(targetText));
+      if (!hit) return false;
+      hit.click();
+      return true;
+    };
+
+    // 1. Select Year
+    if (!clickWheelText(0, String(year))) {
+      await closeDatePickerIfOpen();
+      return false;
+    }
+    await sleep(220);
+    if (shouldAbort()) {
+      await closeDatePickerIfOpen();
+      return false;
+    }
+
+    // 2. Select Month (1..12 without leading zero)
+    if (!clickWheelText(1, String(month))) {
+      await closeDatePickerIfOpen();
+      return false;
+    }
+    // Wait for Day column to regenerate (e.g., 28/29/30/31 days for chosen month)
+    await waitForCondition(() => {
+      if (shouldAbort()) return true;
+      const modal = getOpenDatePickerModal();
+      const wheels = modal ? Array.from(modal.querySelectorAll(".wheel-wrapper > .wheel")) : [];
+      const dayWheel = wheels[2];
+      if (!dayWheel) return false;
+      return Array.from(dayWheel.querySelectorAll("ul.wheel-scroll > li.wheel-item")).some(
+        (li) => (li.textContent || "").trim() === String(day)
+      );
+    }, 1200, 60);
+    await sleep(160);
+    if (shouldAbort()) {
+      await closeDatePickerIfOpen();
+      return false;
+    }
+
+    // 3. Select Day (1..31 without leading zero; if target day > max available, pick last day!)
+    if (!clickWheelText(2, String(day))) {
+      const modal = getOpenDatePickerModal();
+      const wheels = modal ? Array.from(modal.querySelectorAll(".wheel-wrapper > .wheel")) : [];
+      const dayItems = wheels[2]
+        ? Array.from(wheels[2].querySelectorAll("ul.wheel-scroll > li.wheel-item"))
+        : [];
+      if (dayItems.length > 0) {
+        dayItems[dayItems.length - 1].click();
+      } else {
+        await closeDatePickerIfOpen();
+        return false;
+      }
+    }
+    await sleep(220);
+    if (shouldAbort()) {
+      await closeDatePickerIfOpen();
+      return false;
+    }
+
+    // 4. Confirm
+    const modal = getOpenDatePickerModal();
+    const confirmBtn = modal?.querySelector(".picker-choose > span.confirm");
+    if (!confirmBtn) {
+      await closeDatePickerIfOpen();
+      return false;
+    }
+    confirmBtn.click();
+    await waitForCondition(() => !getOpenDatePickerModal(), 2500, 60);
+    await sleep(250);
+    return true;
+  }
+
+  /**
+   * Programmatically switches bigo.tv's BetterScroll wheel date filter to a full calendar month
+   * (Start Date first, then End Date, respecting Bigo's auto-clamp rules) and waits for list reload.
+   */
+  async function switchPortalToMonth(year, month, shouldAbort = () => false) {
+    if (isPortalOnMonth(year, month)) return true;
+    const target = getCalendarMonthRange(year, month);
+    const beforeCards = parseWithdrawCards();
+    const beforeSig = `${beforeCards.length}|${beforeCards[0]?.portalOrderKey || ""}`;
+
+    // Always set Start Date FIRST, then End Date SECOND (because Start Date auto-clamps End Date!)
+    const okStart = await pickSingleDateWheel(0, target.year, target.month, target.startDay, shouldAbort);
+    if (!okStart || shouldAbort()) return false;
+    await sleep(320);
+
+    const okEnd = await pickSingleDateWheel(1, target.year, target.month, target.endDay, shouldAbort);
+    if (!okEnd || shouldAbort()) return false;
+
+    // Wait cleanly for POST .../act58588/agentWithdrawList to update ul.order-list
+    await waitForCondition(() => {
+      if (shouldAbort()) return true;
+      const curCards = parseWithdrawCards();
+      const curSig = `${curCards.length}|${curCards[0]?.portalOrderKey || ""}`;
+      return curSig !== beforeSig && !isBigoListLoading();
+    }, 4500, 100);
+    if (isBigoListLoading()) {
+      await waitForCondition(() => !isBigoListLoading() || shouldAbort(), 3000, 100);
+    }
+    await sleep(300);
+    scrollToPosition(0);
+    return isPortalOnMonth(year, month);
   }
 
   function getCurrentScrollY() {
@@ -802,25 +1004,38 @@
       location.hash = "#/withdrawOrderList";
     }
 
-    // Patient 10s wait for initial cards to render on SPA mount / reload under peak load
-    await waitForCondition(() => parseWithdrawCards().length > 0, 10_000, 100);
-    await sleep(80);
+    // Patient 10s wait for initial cards (or date picker header on day 1 of a brand-new month with 0 orders yet!)
+    await waitForCondition(
+      () =>
+        parseWithdrawCards().length > 0 ||
+        document.querySelectorAll("header.select-date .date-picker span.date").length >= 2,
+      10_000,
+      100
+    );
+    await sleep(120);
 
-    if (parseWithdrawCards().length === 0) {
-      // NEVER falsely declare "not found" when 0 cards rendered (network blip / slow Bigo portal)!
-      return {
-        action: "defer_reload",
-        order,
-        maxReloads: 3,
-        emptyList: true,
-        scan: { scannedCount: 0, newestTime: "", oldestTime: "" },
-      };
+    // Ensure portal is on the current calendar month first if an aborted sweep left it on a previous month
+    const curMonth = getCurrentCalendarMonth();
+    const orderYm = extractOrderYearMonth(order.orderTime);
+    const nowMs = Date.now();
+    const orderTimeMs = parsePortalDateMs(order.orderTime);
+    const isPrevMonthOrder = Boolean(
+      orderYm &&
+        (orderYm.year !== curMonth.year || orderYm.month !== curMonth.month) &&
+        orderTimeMs !== null &&
+        orderTimeMs <= nowMs + 24 * 60 * 60_000 &&
+        nowMs - orderTimeMs <= 366 * 24 * 60 * 60_000
+    );
+
+    if (!isPrevMonthOrder && !isPortalOnMonth(curMonth.year, curMonth.month)) {
+      await switchPortalToMonth(curMonth.year, curMonth.month);
     }
 
-    const scan = await scanAndScrollForOrder(order, { allowScrollOld: true });
-    if (scan.hit) {
-      const hit = scan.hit;
-      const matchedCards = (Array.isArray(scan.matches) && scan.matches.length > 0 ? scan.matches : [hit])
+    const submitMatchedHit = async (scanRes) => {
+      const hit = scanRes.hit;
+      const matchedCards = (
+        Array.isArray(scanRes.matches) && scanRes.matches.length > 0 ? scanRes.matches : [hit]
+      )
         .slice(0, 20)
         .map((c) => ({
           bigoId: c.bigoId,
@@ -864,11 +1079,75 @@
           );
         }
       } else {
-        // Release so next 6s poll retries cleanly instead of silently dropping!
         handledOrderIds.delete(order.id);
         setStatus(`Lỗi gửi kết quả đối chiếu về ZaloKC (sẽ tự thử lại): ${res.error}`, "err");
       }
       return { action: "verified" };
+    };
+
+    // If order explicitly belongs to a previous month (e.g. Nov 30 order sent on Dec 1-3!),
+    // automatically switch the date picker to that month, verify, and ALWAYS restore current month!
+    if (isPrevMonthOrder && orderYm) {
+      setStatus(
+        `📅 Đơn #${order.shortCode} đặt ở tháng ${pad2(orderYm.month)}/${orderYm.year} — đang tự lùi lịch trên Bigo để đối chiếu...`,
+        "warn"
+      );
+      let prevScan = null;
+      try {
+        const switched = await switchPortalToMonth(orderYm.year, orderYm.month);
+        if (switched) {
+          prevScan = await scanAndScrollForOrder(order, { allowScrollOld: true });
+          if (prevScan.hit) {
+            return await submitMatchedHit(prevScan);
+          }
+        }
+      } finally {
+        if (!isPortalOnMonth(curMonth.year, curMonth.month)) {
+          await switchPortalToMonth(curMonth.year, curMonth.month);
+        }
+      }
+      if (prevScan) {
+        return { action: "report_not_found", order, scan: prevScan };
+      }
+    }
+
+    if (parseWithdrawCards().length === 0) {
+      // NEVER falsely declare "not found" when 0 cards rendered (network blip / slow Bigo portal)!
+      return {
+        action: "defer_reload",
+        order,
+        maxReloads: 3,
+        emptyList: true,
+        scan: { scannedCount: 0, newestTime: "", oldestTime: "" },
+      };
+    }
+
+    const scan = await scanAndScrollForOrder(order, { allowScrollOld: true });
+    if (scan.hit) {
+      return await submitMatchedHit(scan);
+    }
+
+    // Fallback: if order had NO orderTime (cropped confirmation bill sent on Dec 1-7!) and wasn't found
+    // in current month, also check the previous month automatically before giving up!
+    if (!orderYm && new Date().getDate() <= 7) {
+      const prevM = getPreviousCalendarMonth();
+      setStatus(
+        `📅 Không thấy #${order.shortCode} ở tháng hiện tại — đang kiểm tra thêm tháng ${pad2(prevM.month)}/${prevM.year}...`,
+        "warn"
+      );
+      try {
+        const switched = await switchPortalToMonth(prevM.year, prevM.month);
+        if (switched) {
+          const prevScan = await scanAndScrollForOrder(order, { allowScrollOld: true });
+          if (prevScan.hit) {
+            return await submitMatchedHit(prevScan);
+          }
+        }
+      } finally {
+        if (!isPortalOnMonth(curMonth.year, curMonth.month)) {
+          await switchPortalToMonth(curMonth.year, curMonth.month);
+        }
+      }
     }
 
     const { isFreshOrder, maxReloads, orderCreatedMs } = getOrderReloadPolicy(order);
@@ -1012,7 +1291,11 @@
     return !shouldAbort();
   }
 
-  async function runUnconfirmedBackgroundSweep({ forced = false, skipReload = false } = {}) {
+  async function runUnconfirmedBackgroundSweep({
+    forced = false,
+    skipReload = false,
+    includePrevMonth = false,
+  } = {}) {
     if (unconfirmedSweepInFlight || verifyInFlight || orderQueue.length > 0) return;
     if (location.hash.toLowerCase().includes("#/login")) return;
     if (!location.hash.includes("withdrawOrderList")) return;
@@ -1032,30 +1315,22 @@
     unconfirmedSweepInFlight = true;
     unconfirmedSweepAbort = false;
     const shouldYield = () => unconfirmedSweepAbort || orderQueue.length > 0 || verifyInFlight;
+    const curMonth = getCurrentCalendarMonth();
 
     let tempPrevTabId = null;
-    try {
-      // Wait cleanly for Vue cards to mount right after an idle reload (yields every 40ms to new bills!)
-      const mountEnd = Date.now() + 8000;
-      while (parseWithdrawCards().length === 0 && Date.now() < mountEnd) {
-        if (shouldYield()) return;
-        await sleep(80);
-      }
-
-      // Phase 1: Lightweight read-only scan of up to ~60 recent cards (or 7 days), strictly yielding to bills!
-      const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60_000;
+    const scanVisibleMonthAndDispatch = async ({ maxScrollSteps, maxCards, cutoffMs }) => {
       let cards = parseWithdrawCards();
-      if (cards.length === 0) return;
+      if (cards.length === 0) return { scanned: 0 };
 
       let abortedEarly = false;
-      for (let step = 0; step < 5; step++) {
+      for (let step = 0; step < maxScrollSteps; step++) {
         if (shouldYield()) {
           abortedEarly = true;
           break;
         }
         const oldestMs = parsePortalDateMs(cards[cards.length - 1]?.orderTime);
-        if (oldestMs !== null && oldestMs < sevenDaysAgoMs) break;
-        if (cards.length >= 60) break;
+        if (oldestMs !== null && oldestMs < cutoffMs) break;
+        if (cards.length >= maxCards) break;
 
         const prevCount = cards.length;
         await triggerWindowScrollBottom();
@@ -1073,7 +1348,7 @@
         if (cards.length === prevCount) break;
       }
 
-      if (abortedEarly || shouldYield()) return;
+      if (abortedEarly || shouldYield()) return { scanned: cards.length, aborted: true };
 
       const unconfirmed = [];
       const completedKeys = [];
@@ -1093,18 +1368,19 @@
         }
       }
 
+      const newestScannedTime = cards[0]?.orderTime || null;
       const oldestScannedTime = cards[cards.length - 1]?.orderTime || null;
       const syncRes = await callApi("/api/bigo/unconfirmed/sync", "POST", {
         unconfirmed,
         completedKeys,
         fullScan: !abortedEarly,
+        newestScannedTime,
         oldestScannedTime,
       });
-      if (!syncRes.ok || shouldYield()) return;
+      if (!syncRes.ok || shouldYield()) return { scanned: cards.length, aborted: shouldYield() };
 
-      lastUnconfirmedSweepAtMs = Date.now();
       const dueKeys = Array.isArray(syncRes.data?.dueKeys) ? syncRes.data.dueKeys : [];
-      if (dueKeys.length === 0) return;
+      if (dueKeys.length === 0) return { scanned: cards.length, dueCount: 0 };
 
       // Phase 2: Targeted card screenshot capture ONLY for orders actually due for reminder!
       const liveCards = parseWithdrawCards();
@@ -1114,14 +1390,16 @@
         .filter(Boolean)
         .slice(0, 12);
 
-      if (targets.length === 0 || shouldYield()) return;
+      if (targets.length === 0 || shouldYield()) return { scanned: cards.length, dueCount: 0 };
 
-      // Briefly foreground bigo.tv tab ONCE for the whole capture batch (restored in finally!)
-      if (document.hidden) {
+      // Briefly foreground bigo.tv tab ONCE for capture batch (restored in outer finally!)
+      if (document.hidden && tempPrevTabId === null) {
         const actRes = await sendBg({ type: "ACTIVATE_BIGO_TAB_TEMP" });
         if (actRes?.ok && actRes.activated && actRes.previousTabId) {
           tempPrevTabId = actRes.previousTabId;
-          if (!(await sleepInterruptible(200, shouldYield))) return;
+          if (!(await sleepInterruptible(200, shouldYield))) {
+            return { scanned: cards.length, aborted: true };
+          }
         }
       }
 
@@ -1167,10 +1445,60 @@
           );
         }
       }
+      return { scanned: cards.length, dueCount: captures.length };
+    };
+
+    try {
+      // Wait cleanly for Vue cards or date header to mount right after an idle reload (yields to new bills!)
+      const mountEnd = Date.now() + 8000;
+      while (
+        parseWithdrawCards().length === 0 &&
+        document.querySelectorAll("header.select-date .date-picker span.date").length < 2 &&
+        Date.now() < mountEnd
+      ) {
+        if (shouldYield()) return;
+        await sleep(80);
+      }
+
+      if (shouldYield()) return;
+      const fourteenDaysAgoMs = Date.now() - 14 * 24 * 60 * 60_000;
+
+      // 1. Scan CURRENT calendar month first
+      if (!isPortalOnMonth(curMonth.year, curMonth.month)) {
+        const okCur = await switchPortalToMonth(curMonth.year, curMonth.month, shouldYield);
+        if (!okCur || shouldYield()) return;
+      }
+      const curRes = await scanVisibleMonthAndDispatch({
+        maxScrollSteps: 5,
+        maxCards: 60,
+        cutoffMs: fourteenDaysAgoMs,
+      });
+      if (curRes?.aborted || shouldYield()) return;
+
+      // 2. Cross-month sweep: during first 7 days of new month OR whenever DB still tracks
+      //    any previous-month unconfirmed orders -> switch to previous month, scan & dispatch, then restore!
+      if (includePrevMonth && !shouldYield()) {
+        const prevMonth = getPreviousCalendarMonth();
+        const switchedPrev = await switchPortalToMonth(prevMonth.year, prevMonth.month, shouldYield);
+        if (switchedPrev && !shouldYield()) {
+          await scanVisibleMonthAndDispatch({
+            maxScrollSteps: 4,
+            maxCards: 40,
+            cutoffMs: fourteenDaysAgoMs,
+          });
+        }
+      }
+
+      if (!shouldYield()) {
+        lastUnconfirmedSweepAtMs = Date.now();
+      }
     } catch {
       // Never disturb withdrawal verification on any background sweep error!
     } finally {
       host.style.display = "";
+      if (!shouldYield() && !isPortalOnMonth(curMonth.year, curMonth.month)) {
+        await switchPortalToMonth(curMonth.year, curMonth.month, () => false).catch(() => undefined);
+      }
       if (tempPrevTabId !== null) {
         await sendBg({ type: "RESTORE_PREVIOUS_TAB", tabId: tempPrevTabId });
       }
@@ -1239,12 +1567,13 @@
 
     // Secondary low-priority task: ONLY when ZERO withdrawal bills are verifying/queued!
     if (list.length === 0 && !verifyInFlight && orderQueue.length === 0 && !unconfirmedSweepInFlight) {
+      const hint = res.data?.unconfirmedScanHint;
+      const includePrevMonth = Boolean(hint?.hasPrevMonthPending || new Date().getDate() <= 7);
       const postReload = await sendBg({ type: "CONSUME_BIGO_UNCONF_RELOAD" });
       if (postReload?.ok && postReload.pending) {
-        void runUnconfirmedBackgroundSweep({ forced: true, skipReload: true });
+        void runUnconfirmedBackgroundSweep({ forced: true, skipReload: true, includePrevMonth });
         return;
       }
-      const hint = res.data?.unconfirmedScanHint;
       const forceNow = Boolean(hint?.hasForceRequests || hint?.manualScanRequested);
       const periodicDue = Boolean(
         hint?.reminderEnabled &&
@@ -1252,7 +1581,7 @@
           Date.now() - lastVerifyActivityMs >= IDLE_AFTER_BILL_MS
       );
       if (forceNow || periodicDue) {
-        void runUnconfirmedBackgroundSweep({ forced: forceNow, skipReload: false });
+        void runUnconfirmedBackgroundSweep({ forced: forceNow, skipReload: false, includePrevMonth });
       }
     }
   }

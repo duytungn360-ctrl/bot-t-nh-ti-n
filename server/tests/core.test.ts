@@ -5688,12 +5688,64 @@ test("Bigo unconfirmed order auto-reminder: card crop + blank-frame fallback + m
       unconfirmed: [portalCards[1], portalCards[3]],
       completedKeys: ["idol_ctv_1|44.00|2026-12-02 10:00:00"],
       fullScan: true,
+      newestScannedTime: "2026-12-02 10:15:00",
+      oldestScannedTime: "2026-12-02 10:00:00",
     });
     assert.ok(syncDone.completedCount >= 1);
     assert.equal(
       bigo.listUnconfirmedReminders().find((r) => r.bigoId === "IDOL_CTV_1")?.status,
       "completed"
     );
+
+    // Cross-month safety: track a Nov 30 unconfirmed order alongside Dec 2 IDOL_CTV_2!
+    const novCard = {
+      bigoId: "NOV_END_1",
+      beansAmount: 4200,
+      usdAmount: 20,
+      orderTime: "2026-11-30 23:40:00",
+      portalStatus: "Hóa đơn chưa được xác nhận",
+      portalNickname: "Late Nov",
+    };
+    bigo.syncUnconfirmedSnapshot({
+      unconfirmed: [novCard],
+      fullScan: true,
+      newestScannedTime: "2026-11-30 23:55:00",
+      oldestScannedTime: "2026-11-25 00:00:00",
+    });
+    // Scanning November MUST NOT falsely close December's IDOL_CTV_2!
+    assert.equal(
+      bigo.listUnconfirmedReminders().find((r) => r.bigoId === "IDOL_CTV_2")?.status,
+      "tracking"
+    );
+    // Even on Dec 15 (> day 7), getUnconfirmedScanHint still flags hasPrevMonthPending=true while Nov order is tracking!
+    assert.equal(bigo.getUnconfirmedScanHint(new Date(2026, 11, 15, 12, 0, 0)).hasPrevMonthPending, true);
+    // Scanning December MUST NOT falsely close Nov 30's NOV_END_1!
+    bigo.syncUnconfirmedSnapshot({
+      unconfirmed: [portalCards[1], portalCards[3]],
+      fullScan: true,
+      newestScannedTime: "2026-12-02 19:00:00",
+      oldestScannedTime: "2026-12-01 00:00:00",
+    });
+    assert.equal(
+      bigo.listUnconfirmedReminders().find((r) => r.bigoId === "NOV_END_1")?.status,
+      "tracking"
+    );
+    // Scanning November again when NOV_END_1 is no longer unconfirmed closes NOV_END_1 cleanly (and leaves Dec untouched!)
+    bigo.syncUnconfirmedSnapshot({
+      unconfirmed: [],
+      fullScan: true,
+      newestScannedTime: "2026-11-30 23:55:00",
+      oldestScannedTime: "2026-11-25 00:00:00",
+    });
+    assert.equal(
+      bigo.listUnconfirmedReminders().find((r) => r.bigoId === "NOV_END_1")?.status,
+      "completed"
+    );
+    assert.equal(
+      bigo.listUnconfirmedReminders().find((r) => r.bigoId === "IDOL_CTV_2")?.status,
+      "tracking"
+    );
+    assert.equal(bigo.getUnconfirmedScanHint(new Date(2026, 11, 15, 12, 0, 0)).hasPrevMonthPending, false);
 
     // Owner Zalo commands: check + toggle OFF/ON
     const checkCmd = await processor.handleTextMessage({

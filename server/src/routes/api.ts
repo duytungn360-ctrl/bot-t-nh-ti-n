@@ -1417,6 +1417,7 @@ export function createApiRouter(deps: {
         unconfirmed: z.array(cardSchema).max(200),
         completedKeys: z.array(z.string()).max(400).optional(),
         fullScan: z.boolean().optional(),
+        newestScannedTime: z.string().nullable().optional(),
         oldestScannedTime: z.string().nullable().optional(),
       });
       const body = schema.parse(req.body);

@@ -1723,6 +1723,7 @@ export class BigoService {
     withinQuietHours: boolean;
     hasForceRequests: boolean;
     manualScanRequested: boolean;
+    hasPrevMonthPending: boolean;
     lastSyncAt: string | null;
     pendingQueueCount: number;
   } {
@@ -1735,6 +1736,16 @@ export class BigoService {
     const queueRow = this.db
       .prepare("SELECT COUNT(*) AS cnt FROM bigo_unconfirmed_queue WHERE status = 'pending'")
       .get() as { cnt: number };
+    const curMonthPrefix = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, "0")}`;
+    const prevPendingRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM bigo_unconfirmed_reminders
+         WHERE status IN ('tracking', 'maxed_out')
+           AND order_time IS NOT NULL
+           AND TRIM(order_time) != ''
+           AND SUBSTR(REPLACE(REPLACE(TRIM(order_time), '.', '-'), '/', '-'), 1, 7) < ?`
+      )
+      .get(curMonthPrefix) as { cnt: number };
     const manualScanRequested =
       this.manualUnconfirmedScanRequestedAtMs > 0 &&
       this.manualUnconfirmedScanRequestedAtMs > this.lastUnconfirmedSyncAtMs;
@@ -1743,6 +1754,7 @@ export class BigoService {
       withinQuietHours: isWithinQuietHours(nowDate, cfg),
       hasForceRequests: Number(forceRow?.cnt ?? 0) > 0,
       manualScanRequested,
+      hasPrevMonthPending: nowDate.getDate() <= 7 || Number(prevPendingRow?.cnt ?? 0) > 0,
       lastSyncAt:
         this.lastUnconfirmedSyncAtMs > 0
           ? new Date(this.lastUnconfirmedSyncAtMs).toISOString()
@@ -1978,6 +1990,7 @@ export class BigoService {
     }>;
     completedKeys?: string[];
     fullScan?: boolean;
+    newestScannedTime?: string | null;
     oldestScannedTime?: string | null;
     now?: Date;
   }): {
@@ -2104,9 +2117,13 @@ export class BigoService {
     }
 
     // 2. On a completed (non-aborted) scan, any previously tracked order whose order_time falls
-    //    within the scanned window (> oldestScannedTime) and is no longer "Hóa đơn chưa được xác nhận" is DONE!
+    //    STRICTLY INSIDE the scanned month/time window [oldestScannedTime .. newestScannedTime]
+    //    and is no longer "Hóa đơn chưa được xác nhận" is DONE!
+    //    (Using BOTH lower & upper bounds guarantees scanning November NEVER falsely closes December orders
+    //     and scanning December NEVER falsely closes November orders!)
     if (params.fullScan) {
       const oldestMs = parsePortalOrderTimeMs(params.oldestScannedTime);
+      const newestMs = parsePortalOrderTimeMs(params.newestScannedTime);
       const activeTracked = this.db
         .prepare(
           "SELECT portal_order_key, order_time FROM bigo_unconfirmed_reminders WHERE status IN ('tracking', 'maxed_out')"
@@ -2116,10 +2133,12 @@ export class BigoService {
       for (const row of activeTracked) {
         if (seenUnconfirmedKeys.has(row.portal_order_key)) continue;
         const rowMs = parsePortalOrderTimeMs(row.order_time);
-        if (oldestMs === null || (rowMs !== null && rowMs >= oldestMs)) {
-          const res = markCompletedStmt.run(nowIso, nowIso, row.portal_order_key);
-          completedCount += Number(res.changes ?? 0);
-        }
+        if (rowMs === null) continue;
+        if (oldestMs !== null && rowMs < oldestMs) continue;
+        if (newestMs !== null && rowMs > newestMs) continue;
+        if (oldestMs === null && newestMs === null) continue;
+        const res = markCompletedStmt.run(nowIso, nowIso, row.portal_order_key);
+        completedCount += Number(res.changes ?? 0);
       }
     }
 
