@@ -44,13 +44,28 @@ export function buildBigoPortalOrderKey(params: {
   return `${cleanId}|${cleanUsd}|beans:${Math.round(params.beansAmount ?? 0)}`;
 }
 
-function isPortalStatusCancelled(portalStatus: string | null | undefined): boolean {
-  const norm = String(portalStatus || "")
+export const BIGO_CONFIRM_DUPLICATE_REPLY = "Cảm ơn đã xác nhận đơn!";
+
+export interface BigoPortalCandidateCard {
+  bigoId?: string | null;
+  beansAmount?: number | null;
+  usdAmount?: number | null;
+  orderTime?: string | null;
+  portalStatus?: string | null;
+  portalNickname?: string | null;
+}
+
+function normalizeStatusText(portalStatus: string | null | undefined): string {
+  return String(portalStatus || "")
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/Đ/g, "D")
     .replace(/đ/g, "d")
     .toLowerCase();
+}
+
+function isPortalStatusCancelled(portalStatus: string | null | undefined): boolean {
+  const norm = normalizeStatusText(portalStatus);
   return (
     norm.includes("da huy") ||
     norm.includes("khong nhan don") ||
@@ -59,6 +74,60 @@ function isPortalStatusCancelled(portalStatus: string | null | undefined): boole
     norm.includes("reject") ||
     norm.includes("fail")
   );
+}
+
+export function isPortalStatusCompleted(portalStatus: string | null | undefined): boolean {
+  const norm = normalizeStatusText(portalStatus);
+  if (!norm || isPortalStatusCancelled(norm)) return false;
+  return (
+    norm.includes("hoan thanh") ||
+    norm.includes("hoan tat") ||
+    norm.includes("da xac nhan") ||
+    norm.includes("da thanh toan") ||
+    norm.includes("da chuyen") ||
+    norm.includes("thanh cong") ||
+    norm.includes("completed") ||
+    norm.includes("confirmed") ||
+    norm.includes("paid") ||
+    norm.includes("success") ||
+    norm.includes("done")
+  );
+}
+
+function parseOrderTimeParts(raw: string | null | undefined): { exact: string; minute: string } | null {
+  const clean = String(raw || "").trim();
+  if (!clean) return null;
+  const m = clean.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?/);
+  if (!m) return null;
+  const yyyy = m[1];
+  const mm = m[2].padStart(2, "0");
+  const dd = m[3].padStart(2, "0");
+  const hh = m[4].padStart(2, "0");
+  const mi = m[5].padStart(2, "0");
+  const ss = m[6] ? m[6].padStart(2, "0") : null;
+  const minute = `${yyyy}-${mm}-${dd} ${hh}:${mi}`;
+  return { exact: ss ? `${minute}:${ss}` : minute, minute };
+}
+
+function isOrderTimeMatching(
+  a: string | null | undefined,
+  b: string | null | undefined,
+  mode: "exact" | "minute"
+): boolean {
+  const pa = parseOrderTimeParts(a);
+  const pb = parseOrderTimeParts(b);
+  if (!pa || !pb) {
+    if (mode === "exact") {
+      const sa = String(a || "").trim();
+      const sb = String(b || "").trim();
+      return Boolean(sa && sb && sa === sb);
+    }
+    return false;
+  }
+  if (mode === "exact") {
+    return pa.exact === pb.exact && pa.exact.length >= 19;
+  }
+  return pa.minute === pb.minute;
 }
 
 export class BigoService {
@@ -245,23 +314,31 @@ export class BigoService {
   }): BigoWithdrawOrder | null {
     const groupMap = new Map(this.ledger.listGroups().map((g) => [g.id, g]));
 
-    // ONLY block duplicates that were ALREADY PAID ('approved') or are CURRENTLY IN-FLIGHT ('verifying')!
+    // ONLY block duplicates that were ALREADY PAID ('approved'), CURRENTLY IN-FLIGHT ('verifying'),
+    // or ALREADY RECORDED AS A DUPLICATE CONFIRMATION BILL ('duplicate' for exact imageHash)!
     // Unverified/blurry 'pending' orders were NEVER credited, so allowing a customer to resend a clearer
     // photo guarantees they are NEVER falsely blocked with "đã được tính tiền trước đó"!
     if (params.imageHash) {
       const byHash = this.db
         .prepare(
-          "SELECT * FROM bigo_withdraw_orders WHERE image_hash = ? AND status IN ('approved', 'verifying') ORDER BY created_at DESC LIMIT 1"
+          `SELECT * FROM bigo_withdraw_orders
+           WHERE image_hash = ? AND status IN ('approved', 'verifying', 'duplicate')
+           ORDER BY CASE status WHEN 'approved' THEN 0 WHEN 'verifying' THEN 1 ELSE 2 END, created_at DESC
+           LIMIT 1`
         )
         .get(params.imageHash) as Record<string, unknown> | undefined;
       if (byHash) return this.mapRow(byHash, groupMap);
     }
 
-    if (params.bigoId && params.usdAmount && params.usdAmount > 0) {
+    // Only short-circuit pre-Extension by (bigoId + usdAmount + orderTime) when an explicit orderTime is present.
+    // Receipts WITHOUT orderTime MUST pass through Chrome Extension set-difference verification so a brand-new
+    // order with the same USD is never falsely blocked AND a 2nd confirmation bill is cleanly caught!
+    const cleanTime = params.orderTime?.trim() || "";
+    if (params.bigoId && params.usdAmount && params.usdAmount > 0 && cleanTime) {
       const key = buildBigoPortalOrderKey({
         bigoId: params.bigoId,
         usdAmount: params.usdAmount,
-        orderTime: params.orderTime,
+        orderTime: cleanTime,
         beansAmount: params.beansAmount,
       });
       const byKey = this.db
@@ -271,22 +348,203 @@ export class BigoService {
         .get(key) as Record<string, unknown> | undefined;
       if (byKey) return this.mapRow(byKey, groupMap);
 
-      if (params.orderTime?.trim()) {
-        const byFields = this.db
+      const byFields = this.db
+        .prepare(
+          `SELECT * FROM bigo_withdraw_orders
+           WHERE LOWER(bigo_id) = LOWER(?) AND ABS(usd_amount - ?) < 0.01
+             AND order_time = ? AND status IN ('approved', 'verifying')
+           LIMIT 1`
+        )
+        .get(params.bigoId.trim(), params.usdAmount, cleanTime) as
+        | Record<string, unknown>
+        | undefined;
+      if (byFields) return this.mapRow(byFields, groupMap);
+
+      const parsedTarget = parseOrderTimeParts(cleanTime);
+      if (parsedTarget && parsedTarget.exact !== cleanTime) {
+        const byNormKey = this.db
           .prepare(
-            `SELECT * FROM bigo_withdraw_orders
-             WHERE LOWER(bigo_id) = LOWER(?) AND ABS(usd_amount - ?) < 0.01
-               AND order_time = ? AND status IN ('approved', 'verifying')
-             LIMIT 1`
+            "SELECT * FROM bigo_withdraw_orders WHERE portal_order_key = ? AND status IN ('approved', 'verifying') LIMIT 1"
           )
-          .get(params.bigoId.trim(), params.usdAmount, params.orderTime.trim()) as
-          | Record<string, unknown>
-          | undefined;
-        if (byFields) return this.mapRow(byFields, groupMap);
+          .get(
+            buildBigoPortalOrderKey({
+              bigoId: params.bigoId,
+              usdAmount: params.usdAmount,
+              orderTime: parsedTarget.exact,
+              beansAmount: params.beansAmount,
+            })
+          ) as Record<string, unknown> | undefined;
+        if (byNormKey) return this.mapRow(byNormKey, groupMap);
       }
     }
 
     return null;
+  }
+
+  public recordDuplicateOrder(params: {
+    group: Group;
+    senderZaloId: string;
+    senderName: string;
+    parsedAI: ParsedBillAI;
+    imagePath: string | null;
+    imageHash: string;
+    sourceMessageId?: string | null;
+    duplicateOfShortCode: string;
+    portalStatus?: string | null;
+    portalNickname?: string | null;
+    portalVerified?: boolean;
+    isConfirmationBill: boolean;
+  }): {
+    order: BigoWithdrawOrder;
+    zaloReplyText: string;
+  } {
+    const id = crypto.randomUUID();
+    const shortCode = orderShortCode();
+    const now = new Date().toISOString();
+    const bigoId = (params.parsedAI.bigoId || "").trim();
+    const usdAmount = Number(params.parsedAI.usdAmount ?? 0);
+    const beansAmount = Math.round(Number(params.parsedAI.beansAmount ?? 0));
+    const reason = params.isConfirmationBill
+      ? `Bill xác nhận trùng đơn đã tính tiền #${params.duplicateOfShortCode}`
+      : `Trùng đơn rút đậu #${params.duplicateOfShortCode} đã tính tiền trước đó`;
+
+    this.db
+      .prepare(
+        `INSERT INTO bigo_withdraw_orders (
+          id, short_code, group_id, sender_zalo_id, sender_name,
+          bigo_id, beans_amount, usd_amount, reseller_name, order_time,
+          bank_name, bank_account, account_holder,
+          image_path, image_hash, confidence, ai_reasoning, ai_raw_json,
+          rate_used, vnd_amount, portal_status, portal_nickname, portal_verified,
+          status, reject_reason, reviewed_by, source_message_id, created_at, verified_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, 'duplicate', ?, 'Auto-Duplicate', ?, ?, ?)`
+      )
+      .run(
+        id,
+        shortCode,
+        params.group.id,
+        params.senderZaloId,
+        params.senderName,
+        bigoId,
+        beansAmount,
+        usdAmount,
+        params.parsedAI.bigoResellerName ?? null,
+        params.parsedAI.transferTime ?? null,
+        params.parsedAI.bankName ?? null,
+        params.parsedAI.receiverAccount ?? null,
+        params.parsedAI.receiverName ?? null,
+        params.imagePath,
+        params.imageHash,
+        params.parsedAI.confidence,
+        params.parsedAI.reasoning,
+        JSON.stringify(params.parsedAI),
+        params.portalStatus ?? null,
+        params.portalNickname ?? null,
+        params.portalVerified ? 1 : 0,
+        reason,
+        params.sourceMessageId ?? null,
+        now,
+        now
+      );
+
+    this.ledger.addLog(
+      "info",
+      params.isConfirmationBill ? "bigo.withdraw_confirm_duplicate" : "bigo.withdraw_duplicate",
+      `${reason} (${bigoId} - $${formatUsdAmount(usdAmount)} | #${shortCode})`,
+      params.group.id
+    );
+
+    return {
+      order: this.getOrderByIdOrCode(id)!,
+      zaloReplyText: params.isConfirmationBill
+        ? BIGO_CONFIRM_DUPLICATE_REPLY
+        : `⚠️ Đơn rút đậu này đã được tính tiền trước đó (#${params.duplicateOfShortCode}).`,
+    };
+  }
+
+  private getOrderAiBigoStatus(orderId: string): ParsedBillAI["bigoOrderStatus"] {
+    const row = this.db
+      .prepare("SELECT ai_raw_json FROM bigo_withdraw_orders WHERE id = ? LIMIT 1")
+      .get(orderId) as { ai_raw_json: string | null } | undefined;
+    if (!row?.ai_raw_json) return null;
+    try {
+      const parsed = JSON.parse(row.ai_raw_json) as Partial<ParsedBillAI>;
+      return parsed.bigoOrderStatus ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private findRecentApprovedOrders(params: {
+    bigoId: string;
+    usdAmount: number;
+    excludeOrderId: string;
+    groupId?: string;
+    withinDays: number;
+  }): Array<{
+    id: string;
+    short_code: string;
+    group_id: string;
+    bigo_id: string;
+    usd_amount: number;
+    order_time: string | null;
+    portal_order_key: string | null;
+    portal_status: string | null;
+    image_hash: string | null;
+    created_at: string;
+  }> {
+    const cutoffIso = new Date(Date.now() - params.withinDays * 24 * 60 * 60_000).toISOString();
+    if (params.groupId) {
+      return this.db
+        .prepare(
+          `SELECT id, short_code, group_id, bigo_id, usd_amount, order_time, portal_order_key, portal_status, image_hash, created_at
+           FROM bigo_withdraw_orders
+           WHERE status = 'approved'
+             AND group_id = ?
+             AND LOWER(bigo_id) = LOWER(?)
+             AND ABS(usd_amount - ?) < 0.01
+             AND id != ?
+             AND created_at >= ?
+           ORDER BY created_at DESC
+           LIMIT 10`
+        )
+        .all(params.groupId, params.bigoId.trim(), params.usdAmount, params.excludeOrderId, cutoffIso) as Array<{
+        id: string;
+        short_code: string;
+        group_id: string;
+        bigo_id: string;
+        usd_amount: number;
+        order_time: string | null;
+        portal_order_key: string | null;
+        portal_status: string | null;
+        image_hash: string | null;
+        created_at: string;
+      }>;
+    }
+    return this.db
+      .prepare(
+        `SELECT id, short_code, group_id, bigo_id, usd_amount, order_time, portal_order_key, portal_status, image_hash, created_at
+         FROM bigo_withdraw_orders
+         WHERE status = 'approved'
+           AND LOWER(bigo_id) = LOWER(?)
+           AND ABS(usd_amount - ?) < 0.01
+           AND id != ?
+           AND created_at >= ?
+         ORDER BY created_at DESC
+         LIMIT 10`
+      )
+      .all(params.bigoId.trim(), params.usdAmount, params.excludeOrderId, cutoffIso) as Array<{
+      id: string;
+      short_code: string;
+      group_id: string;
+      bigo_id: string;
+      usd_amount: number;
+      order_time: string | null;
+      portal_order_key: string | null;
+      portal_status: string | null;
+      image_hash: string | null;
+      created_at: string;
+    }>;
   }
 
   public formatApprovedReplyText(params: {
@@ -404,6 +662,7 @@ export class BigoService {
       portalStatus?: string | null;
       portalNickname?: string | null;
       reason?: string | null;
+      matchedCards?: BigoPortalCandidateCard[];
     }
   ): {
     order: BigoWithdrawOrder;
@@ -414,7 +673,7 @@ export class BigoService {
     if (!order) {
       throw new Error("Không tìm thấy đơn rút đậu Bigo.");
     }
-    if (order.status === "approved" || order.status === "rejected") {
+    if (order.status === "approved" || order.status === "rejected" || order.status === "duplicate") {
       return { order, entry: null, zaloReplyText: null };
     }
     // Idempotent guard: avoid duplicate "Đơn không được ghi nhận" notifications if an Extension retry re-posts verified=false
@@ -428,14 +687,59 @@ export class BigoService {
     }
 
     const now = new Date().toISOString();
+    const aiOrderStatus = this.getOrderAiBigoStatus(order.id);
 
-    // Case 1: Not found on bigo.tv OR portal shows Cancelled / Rejected -> hold in PENDING (never auto-credit!)
-    if (!result.verified || isPortalStatusCancelled(result.portalStatus)) {
-      const isCancelled = Boolean(result.portalStatus && isPortalStatusCancelled(result.portalStatus));
-      const reason = isCancelled
-        ? `Đơn trên hệ thống đang ở trạng thái "${result.portalStatus}" — không cộng tiền!`
-        : result.reason?.trim() || "Đơn không được ghi nhận ở hệ thống.";
+    const markDuplicate = (params: {
+      originalShortCode: string;
+      isConfirmationBill: boolean;
+      portalVerified: boolean;
+      portalStatus?: string | null;
+      portalNickname?: string | null;
+      extraNote?: string;
+    }) => {
+      const baseReason = params.isConfirmationBill
+        ? `Bill xác nhận trùng đơn đã tính tiền #${params.originalShortCode}`
+        : `Trùng đơn rút đậu #${params.originalShortCode} đã đối chiếu & cộng tiền trước đó`;
+      const reason = params.extraNote ? `${baseReason} (${params.extraNote})` : baseReason;
 
+      this.db
+        .prepare(
+          `UPDATE bigo_withdraw_orders
+           SET status = 'duplicate', vnd_amount = 0, portal_verified = ?, portal_status = ?, portal_nickname = ?,
+               reject_reason = ?, reviewed_by = 'Auto-Duplicate', verified_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          params.portalVerified ? 1 : 0,
+          params.portalStatus ?? null,
+          params.portalNickname ?? null,
+          reason,
+          now,
+          order.id
+        );
+
+      this.ledger.addLog(
+        "info",
+        params.isConfirmationBill ? "bigo.withdraw_confirm_duplicate" : "bigo.withdraw_duplicate",
+        `${reason} (${order.bigoId} - $${formatUsdAmount(order.usdAmount)} | #${order.shortCode})`,
+        group.id
+      );
+
+      return {
+        order: this.getOrderByIdOrCode(order.id)!,
+        entry: null,
+        zaloReplyText: params.isConfirmationBill
+          ? BIGO_CONFIRM_DUPLICATE_REPLY
+          : `⚠️ Đơn rút đậu này đã được tính tiền trước đó (#${params.originalShortCode}).`,
+      };
+    };
+
+    const markUnverifiedPending = (params: {
+      isCancelled: boolean;
+      portalStatus?: string | null;
+      portalNickname?: string | null;
+      reason: string;
+    }) => {
       this.db
         .prepare(
           `UPDATE bigo_withdraw_orders
@@ -444,9 +748,9 @@ export class BigoService {
            WHERE id = ?`
         )
         .run(
-          result.portalStatus ?? null,
-          result.portalNickname ?? null,
-          reason,
+          params.portalStatus ?? null,
+          params.portalNickname ?? null,
+          params.reason,
           now,
           order.id
         );
@@ -454,14 +758,14 @@ export class BigoService {
       this.ledger.addLog(
         "warn",
         "bigo.withdraw_unverified",
-        `Đơn rút đậu #${order.shortCode} (${order.bigoId} - $${formatUsdAmount(order.usdAmount)}) chưa khớp web Bigo: ${reason}`,
+        `Đơn rút đậu #${order.shortCode} (${order.bigoId} - $${formatUsdAmount(order.usdAmount)}) chưa khớp web Bigo: ${params.reason}`,
         group.id
       );
 
       const isBlurryConfidence =
-        !isCancelled && order.confidence > 0 && order.confidence < 0.8;
-      const zaloReplyText = isCancelled
-        ? `Đơn không được ghi nhận ở hệ thống (${result.portalStatus}) (#${order.shortCode}).`
+        !params.isCancelled && order.confidence > 0 && order.confidence < 0.8;
+      const zaloReplyText = params.isCancelled
+        ? `Đơn không được ghi nhận ở hệ thống (${params.portalStatus}) (#${order.shortCode}).`
         : isBlurryConfidence
           ? `⚠️ Ảnh bill rút đậu hơi mờ (đọc ra: ${order.bigoId} / $${formatUsdAmount(order.usdAmount)}) nên chưa đối chiếu được trên hệ thống (#${order.shortCode}). Anh/chị gửi lại ảnh rõ nét hơn giúp em nhé!`
           : `Đơn không được ghi nhận ở hệ thống (#${order.shortCode}).`;
@@ -471,50 +775,271 @@ export class BigoService {
         entry: null,
         zaloReplyText,
       };
+    };
+
+    // Branch A: Not found on bigo.tv!
+    if (!result.verified) {
+      // Case 5: Check if this is a confirmation bill for an older ALREADY-PAID order in this group (<= 14 days)
+      // that rolled off the bigo.tv date filter or scroll window!
+      const oldPaidOrders = this.findRecentApprovedOrders({
+        bigoId: order.bigoId,
+        usdAmount: order.usdAmount,
+        excludeOrderId: order.id,
+        groupId: group.id,
+        withinDays: 14,
+      });
+      if (oldPaidOrders.length > 0) {
+        const matchedOldByTime = order.orderTime
+          ? oldPaidOrders.find(
+              (o) =>
+                isOrderTimeMatching(order.orderTime, o.order_time, "exact") ||
+                isOrderTimeMatching(order.orderTime, o.order_time, "minute")
+            )
+          : undefined;
+        const matchedOld =
+          matchedOldByTime ?? (aiOrderStatus === "completed" ? oldPaidOrders[0] : undefined);
+        if (matchedOld) {
+          const isConfirmationBill =
+            aiOrderStatus === "completed" ||
+            (aiOrderStatus !== "under_review" &&
+              Boolean(order.imageHash && matchedOld.image_hash && order.imageHash !== matchedOld.image_hash));
+          return markDuplicate({
+            originalShortCode: matchedOld.short_code,
+            isConfirmationBill,
+            portalVerified: false,
+            extraNote: "đơn cũ đã trôi khỏi danh sách Bigo",
+          });
+        }
+      }
+
+      return markUnverifiedPending({
+        isCancelled: false,
+        portalStatus: result.portalStatus,
+        portalNickname: result.portalNickname,
+        reason: result.reason?.trim() || "Đơn không được ghi nhận ở hệ thống.",
+      });
     }
 
-    // Case 2: Verified on bigo.tv! Enforce strict cross-group UNIQUE portalOrderKey anti-duplicate check!
-    const verifiedBigoId = (result.bigoId?.trim() || order.bigoId).trim();
-    const verifiedUsd =
-      typeof result.usdAmount === "number" && result.usdAmount > 0
-        ? Number(result.usdAmount.toFixed(2))
-        : order.usdAmount;
-    const verifiedBeans =
-      typeof result.beansAmount === "number" && result.beansAmount > 0
-        ? Math.round(result.beansAmount)
-        : order.beansAmount;
-    const verifiedOrderTime = result.orderTime?.trim() || order.orderTime;
+    // Branch B: Verified on bigo.tv! Build full candidate set (Cases 1–4 set-difference logic).
+    const rawCards: BigoPortalCandidateCard[] =
+      Array.isArray(result.matchedCards) && result.matchedCards.length > 0
+        ? result.matchedCards
+        : [
+            {
+              bigoId: result.bigoId,
+              beansAmount: result.beansAmount,
+              usdAmount: result.usdAmount,
+              orderTime: result.orderTime,
+              portalStatus: result.portalStatus,
+              portalNickname: result.portalNickname,
+            },
+          ];
 
-    const portalOrderKey = buildBigoPortalOrderKey({
-      bigoId: verifiedBigoId,
-      usdAmount: verifiedUsd,
-      orderTime: verifiedOrderTime,
-      beansAmount: verifiedBeans,
-    });
-
-    const dupExisting = this.db
-      .prepare(
-        "SELECT short_code, usd_amount FROM bigo_withdraw_orders WHERE portal_order_key = ? AND id != ? LIMIT 1"
-      )
-      .get(portalOrderKey, order.id) as { short_code: string; usd_amount: number } | undefined;
-
-    if (dupExisting) {
-      const dupReason = `Trùng đơn rút đậu #${dupExisting.short_code} (${verifiedBigoId} - $${formatUsdAmount(dupExisting.usd_amount)}) đã đối chiếu & cộng tiền trước đó!`;
-      this.db
-        .prepare(
-          `UPDATE bigo_withdraw_orders
-           SET status = 'pending', portal_verified = 0, portal_status = ?, reject_reason = ?, verified_at = ?
-           WHERE id = ?`
-        )
-        .run(result.portalStatus ?? null, dupReason, now, order.id);
-
-      this.ledger.addLog("warn", "bigo.withdraw_duplicate", dupReason, group.id);
-      return {
-        order: this.getOrderByIdOrCode(order.id)!,
-        entry: null,
-        zaloReplyText: `⚠️ Đơn rút đậu này đã được tính tiền trước đó (#${dupExisting.short_code}).`,
-      };
+    interface EvaluatedCandidate {
+      bigoId: string;
+      usdAmount: number;
+      beansAmount: number;
+      orderTime: string | null;
+      portalStatus: string | null;
+      portalNickname: string | null;
+      cancelled: boolean;
+      portalOrderKey: string;
+      existingPaid: {
+        short_code: string;
+        usd_amount: number;
+        order_time: string | null;
+        image_hash: string | null;
+      } | null;
     }
+
+    const seenKeys = new Set<string>();
+    const candidates: EvaluatedCandidate[] = [];
+    for (const raw of rawCards) {
+      const cBigoId = (raw.bigoId?.trim() || order.bigoId).trim();
+      const cUsd =
+        typeof raw.usdAmount === "number" && raw.usdAmount > 0
+          ? Number(raw.usdAmount.toFixed(2))
+          : order.usdAmount;
+      const cBeans =
+        typeof raw.beansAmount === "number" && raw.beansAmount > 0
+          ? Math.round(raw.beansAmount)
+          : order.beansAmount;
+      const cOrderTime = raw.orderTime?.trim() || null;
+      const cPortalStatus = raw.portalStatus ?? null;
+      const cPortalNickname = raw.portalNickname ?? null;
+      const cKey = buildBigoPortalOrderKey({
+        bigoId: cBigoId,
+        usdAmount: cUsd,
+        orderTime: cOrderTime || order.orderTime,
+        beansAmount: cBeans,
+      });
+      if (seenKeys.has(cKey)) continue;
+      seenKeys.add(cKey);
+
+      const existingPaid =
+        (this.db
+          .prepare(
+            "SELECT short_code, usd_amount, order_time, image_hash FROM bigo_withdraw_orders WHERE portal_order_key = ? AND id != ? LIMIT 1"
+          )
+          .get(cKey, order.id) as
+          | {
+              short_code: string;
+              usd_amount: number;
+              order_time: string | null;
+              image_hash: string | null;
+            }
+          | undefined) ?? null;
+
+      candidates.push({
+        bigoId: cBigoId,
+        usdAmount: cUsd,
+        beansAmount: cBeans,
+        orderTime: cOrderTime,
+        portalStatus: cPortalStatus,
+        portalNickname: cPortalNickname,
+        cancelled: isPortalStatusCancelled(cPortalStatus),
+        portalOrderKey: cKey,
+        existingPaid,
+      });
+    }
+
+    let selectedCandidate: EvaluatedCandidate | null = null;
+
+    // Subcase A: Receipt has an explicit orderTime matching a specific portal card (exact second first, else unique minute)
+    if (order.orderTime?.trim()) {
+      const exactHit = candidates.find((c) => isOrderTimeMatching(order.orderTime, c.orderTime, "exact"));
+      const minuteHits = exactHit
+        ? []
+        : candidates.filter((c) => isOrderTimeMatching(order.orderTime, c.orderTime, "minute"));
+      const timeMatched = exactHit ?? (minuteHits.length === 1 ? minuteHits[0] : null);
+
+      if (timeMatched) {
+        if (timeMatched.cancelled) {
+          return markUnverifiedPending({
+            isCancelled: true,
+            portalStatus: timeMatched.portalStatus,
+            portalNickname: timeMatched.portalNickname,
+            reason: `Đơn trên hệ thống đang ở trạng thái "${timeMatched.portalStatus}" — không cộng tiền!`,
+          });
+        }
+        if (timeMatched.existingPaid) {
+          const isConfirmationBill =
+            aiOrderStatus === "completed" ||
+            (aiOrderStatus !== "under_review" && isPortalStatusCompleted(timeMatched.portalStatus));
+          return markDuplicate({
+            originalShortCode: timeMatched.existingPaid.short_code,
+            isConfirmationBill,
+            portalVerified: true,
+            portalStatus: timeMatched.portalStatus,
+            portalNickname: timeMatched.portalNickname,
+          });
+        }
+        // Case 3 (or Case 1 with timestamp): Exact unpaid card matched!
+        selectedCandidate = timeMatched;
+      }
+    }
+
+    // Subcase B: No explicit creation-time match (e.g., confirmation screenshot lacks creation timestamp or shows completion time)
+    if (!selectedCandidate) {
+      const validCandidates = candidates.filter((c) => !c.cancelled);
+      if (validCandidates.length === 0) {
+        const firstCancelled = candidates[0];
+        return markUnverifiedPending({
+          isCancelled: true,
+          portalStatus: firstCancelled?.portalStatus ?? result.portalStatus,
+          portalNickname: firstCancelled?.portalNickname ?? result.portalNickname,
+          reason: `Đơn trên hệ thống đang ở trạng thái "${firstCancelled?.portalStatus || result.portalStatus}" — không cộng tiền!`,
+        });
+      }
+
+      const paidCandidates = validCandidates.filter((c) => Boolean(c.existingPaid));
+      const unpaidCandidates = validCandidates.filter((c) => !c.existingPaid);
+
+      // Case 2: EVERY matching valid card on bigo.tv is ALREADY PAID in DB!
+      if (unpaidCandidates.length === 0) {
+        const paidCard = paidCandidates[0];
+        const isConfirmationBill =
+          aiOrderStatus === "completed" ||
+          (aiOrderStatus !== "under_review" && isPortalStatusCompleted(paidCard.portalStatus));
+        return markDuplicate({
+          originalShortCode: paidCard.existingPaid!.short_code,
+          isConfirmationBill,
+          portalVerified: true,
+          portalStatus: paidCard.portalStatus,
+          portalNickname: paidCard.portalNickname,
+        });
+      }
+
+      // Guard against infinite-scroll pagination blindspot: also check SQLite for recent (72h) already-paid
+      // orders for the same (bigoId, usdAmount) in this group that may have scrolled off page 1 of bigo.tv!
+      const seenPaidKeys = new Set(paidCandidates.map((c) => c.portalOrderKey));
+      const extraRecentPaid = this.findRecentApprovedOrders({
+        bigoId: unpaidCandidates[0].bigoId,
+        usdAmount: unpaidCandidates[0].usdAmount,
+        excludeOrderId: order.id,
+        groupId: group.id,
+        withinDays: 3,
+      }).filter((r) => !r.portal_order_key || !seenPaidKeys.has(r.portal_order_key));
+
+      // Case 4 (AMBIGUOUS): BOTH already-paid order(s) AND unpaid card(s) exist for the same ID + USD,
+      // AND this screenshot lacks a matching creation timestamp! Hold in 'pending' for ADM confirmation.
+      if (paidCandidates.length + extraRecentPaid.length > 0) {
+        const refPaid = paidCandidates[0]
+          ? {
+              shortCode: paidCandidates[0].existingPaid!.short_code,
+              orderTime: paidCandidates[0].orderTime || paidCandidates[0].existingPaid!.order_time,
+            }
+          : {
+              shortCode: extraRecentPaid[0].short_code,
+              orderTime: extraRecentPaid[0].order_time,
+            };
+        const refUnpaid = unpaidCandidates[0];
+        const paidTimeSuffix = refPaid.orderTime ? ` lúc ${refPaid.orderTime}` : "";
+        const unpaidTimeSuffix = refUnpaid.orderTime ? `lúc ${refUnpaid.orderTime}` : "mới trên Bigo";
+        const ambigReason = `Nghi trùng bill xác nhận: có cả đơn đã tính (#${refPaid.shortCode}${paidTimeSuffix}) và đơn chưa tính (${unpaidTimeSuffix}) cùng $${formatUsdAmount(refUnpaid.usdAmount)}, nhưng ảnh không khớp giờ đặt đơn.`;
+
+        this.db
+          .prepare(
+            `UPDATE bigo_withdraw_orders
+             SET status = 'pending', portal_verified = 0, portal_status = ?, portal_nickname = ?,
+                 reject_reason = ?, verified_at = ?
+             WHERE id = ?`
+          )
+          .run(
+            refUnpaid.portalStatus ?? null,
+            refUnpaid.portalNickname ?? null,
+            ambigReason,
+            now,
+            order.id
+          );
+
+        this.ledger.addLog(
+          "warn",
+          "bigo.withdraw_ambiguous_duplicate",
+          `Đơn #${order.shortCode} (${refUnpaid.bigoId} - $${formatUsdAmount(refUnpaid.usdAmount)}): ${ambigReason}`,
+          group.id
+        );
+
+        return {
+          order: this.getOrderByIdOrCode(order.id)!,
+          entry: null,
+          zaloReplyText:
+            `⚠️ Phát hiện trên web Bigo có cả đơn đã tính (#${refPaid.shortCode}${paidTimeSuffix}) và đơn chưa tính (${unpaidTimeSuffix}) cùng $${formatUsdAmount(refUnpaid.usdAmount)} của ${refUnpaid.bigoId}, nhưng ảnh này không rõ giờ đặt đơn (#${order.shortCode}).\n` +
+            `👉 Nếu là đơn mới ADM gõ "duyet ${order.shortCode}", nếu là ảnh xác nhận lại đơn cũ thì gõ "huy ${order.shortCode}".`,
+        };
+      }
+
+      // Case 1: Unambiguous brand-new unpaid card (including idols who confirmed FIRST and sent for the 1st time!)
+      selectedCandidate = unpaidCandidates[0];
+    }
+
+    const verifiedBigoId = selectedCandidate.bigoId;
+    const verifiedUsd = selectedCandidate.usdAmount;
+    const verifiedBeans = selectedCandidate.beansAmount;
+    const verifiedOrderTime = selectedCandidate.orderTime || order.orderTime;
+    const verifiedPortalStatus = selectedCandidate.portalStatus;
+    const verifiedPortalNickname = selectedCandidate.portalNickname;
+    const portalOrderKey = selectedCandidate.portalOrderKey;
 
     // Resolve authoritative bean rate right at settlement time!
     const rateInfo = this.resolveEffectiveBeanRate(group, verifiedUsd);
@@ -526,7 +1051,7 @@ export class BigoService {
                reject_reason = 'Chưa có bảng rate đậu hợp lệ', verified_at = ?
            WHERE id = ?`
         )
-        .run(result.portalStatus ?? null, result.portalNickname ?? null, now, order.id);
+        .run(verifiedPortalStatus ?? null, verifiedPortalNickname ?? null, now, order.id);
       return {
         order: this.getOrderByIdOrCode(order.id)!,
         entry: null,
@@ -568,8 +1093,8 @@ export class BigoService {
           verifiedOrderTime ?? null,
           rateUsed,
           vndAmount,
-          result.portalStatus ?? null,
-          result.portalNickname ?? null,
+          verifiedPortalStatus ?? null,
+          verifiedPortalNickname ?? null,
           portalOrderKey,
           createdEntry.id,
           now,
@@ -609,7 +1134,7 @@ export class BigoService {
     this.ledger.addLog(
       "info",
       "bigo.withdraw_verified",
-      `Đã đối chiếu web Bigo đơn #${order.shortCode}: ${verifiedBigoId} ($${formatUsdAmount(verifiedUsd)} x ${formatNumber(rateUsed)} = +${formatNumber(vndAmount)} đ) [${result.portalStatus || "OK"}]`,
+      `Đã đối chiếu web Bigo đơn #${order.shortCode}: ${verifiedBigoId} ($${formatUsdAmount(verifiedUsd)} x ${formatNumber(rateUsed)} = +${formatNumber(vndAmount)} đ) [${verifiedPortalStatus || "OK"}]`,
       group.id
     );
 
@@ -647,6 +1172,9 @@ export class BigoService {
       if (order.status === "approved") {
         throw new Error(`Đơn rút đậu #${order.shortCode} đã duyệt rồi, hãy dùng lệnh xóa dòng sổ để hoàn tác.`);
       }
+      if (order.status === "duplicate") {
+        throw new Error(`Đơn rút đậu #${order.shortCode} đã được đánh dấu trùng trước đó (không cộng tiền).`);
+      }
       this.db
         .prepare(
           "UPDATE bigo_withdraw_orders SET status = 'rejected', reviewed_by = ?, verified_at = ? WHERE id = ?"
@@ -669,6 +1197,9 @@ export class BigoService {
     if (order.status === "approved") {
       throw new Error(`Đơn rút đậu #${order.shortCode} đã được duyệt trước đó.`);
     }
+    if (order.status === "duplicate") {
+      throw new Error(`Đơn rút đậu #${order.shortCode} là bill xác nhận trùng đơn đã tính tiền — không thể duyệt lại.`);
+    }
     const group = this.ledger.getGroupById(order.groupId);
     if (!group) throw new Error("Không tìm thấy nhóm Zalo.");
 
@@ -678,12 +1209,24 @@ export class BigoService {
     }
     const rateUsed = rateInfo.rateVnd;
     const vndAmount = Math.round(order.usdAmount * rateUsed);
-    const portalOrderKey = buildBigoPortalOrderKey({
+    let portalOrderKey = buildBigoPortalOrderKey({
       bigoId: order.bigoId,
       usdAmount: order.usdAmount,
       orderTime: order.orderTime,
       beansAmount: order.beansAmount,
     });
+    const colliding = this.db
+      .prepare("SELECT short_code FROM bigo_withdraw_orders WHERE portal_order_key = ? AND id != ? LIMIT 1")
+      .get(portalOrderKey, order.id) as { short_code: string } | undefined;
+    if (colliding) {
+      if (order.orderTime?.trim()) {
+        throw new Error(
+          `Đơn rút đậu #${order.shortCode} trùng thời gian đặt đơn với đơn đã duyệt #${colliding.short_code}.`
+        );
+      }
+      // Safe unique key when ADM manually approves a timestamp-less pending order (e.g. resolving Case 4)
+      portalOrderKey = `${portalOrderKey}|manual:${order.shortCode}`;
+    }
     const now = new Date().toISOString();
 
     let createdEntry: LedgerEntry;

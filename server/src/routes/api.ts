@@ -1327,6 +1327,14 @@ export function createApiRouter(deps: {
 
   router.post("/bigo/orders/:orderId/verify-result", requireBridgeToken, async (req, res) => {
     try {
+      const candidateCardSchema = z.object({
+        bigoId: z.string().nullable().optional(),
+        beansAmount: z.number().nullable().optional(),
+        usdAmount: z.number().nullable().optional(),
+        orderTime: z.string().nullable().optional(),
+        portalStatus: z.string().nullable().optional(),
+        portalNickname: z.string().nullable().optional(),
+      });
       const schema = z.object({
         verified: z.boolean(),
         bigoId: z.string().nullable().optional(),
@@ -1336,6 +1344,7 @@ export function createApiRouter(deps: {
         portalStatus: z.string().nullable().optional(),
         portalNickname: z.string().nullable().optional(),
         reason: z.string().nullable().optional(),
+        matchedCards: z.array(candidateCardSchema).max(30).optional(),
       });
       const body = schema.parse(req.body);
       const orderId = String(req.params.orderId);

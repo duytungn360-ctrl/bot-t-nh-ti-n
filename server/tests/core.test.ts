@@ -4769,3 +4769,398 @@ test("BCMS auto-relogin: AES-256-GCM encrypted credentials, masking, toggle, log
     db.close();
   }
 });
+
+test("Bigo 2nd confirmation bill protection: all 5 set-difference cases + polite thank-you reply + duplicate guards", async () => {
+  const db = new AppDatabase(":memory:");
+  const config = new ConfigService(db);
+  const ledger = new LedgerService(db);
+  const bcms = new BcmsService(db, ledger, config);
+  const bigo = new BigoService(db, ledger, config);
+  const parser = new GeminiBillParser(config);
+  const tempUploads = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-bigo-confirm-dup-test-"));
+
+  try {
+    const processor = new MessageProcessor(ledger, config, parser, tempUploads, bcms, bigo);
+    ledger.upsertAdmin({ zaloUserId: "u-tung", displayName: "Nguyễn Duy Tùng", role: "owner" });
+
+    const g = ledger.upsertGroup({
+      zaloGroupId: "z-bigo-confirm-1",
+      name: "🫘Idol Test Rút Đậu",
+      isActive: true,
+    });
+    config.setDefaultBeanRateTiers([
+      { minUsd: 0, maxUsd: 100, minInclusive: true, maxInclusive: false, rateVnd: 25_000 },
+      { minUsd: 100, maxUsd: null, minInclusive: true, maxInclusive: true, rateVnd: 26_000 },
+    ]);
+
+    const makeReceipt = (overrides: Partial<ParsedBillAI>): ParsedBillAI => ({
+      documentType: "bigo_bean_withdraw",
+      isTransferBill: false,
+      transferStatus: "unknown",
+      amount: null,
+      currency: "USD",
+      bankName: "MB BANK",
+      senderName: null,
+      senderAccount: null,
+      receiverName: "IDOL TEST",
+      receiverAccount: "0912345678",
+      receiverBank: "MB BANK",
+      transactionCode: null,
+      transferTime: "2026-12-02 10:00:00",
+      memo: null,
+      bigoId: "IDOL88",
+      beansAmount: 42_000,
+      usdAmount: 200,
+      bigoResellerName: "HỒ LY",
+      bigoOrderStatus: "under_review",
+      confidence: 0.98,
+      reasoning: "Bigo bean withdrawal",
+      ...overrides,
+    });
+
+    // CASE 1: Idol confirms FIRST on Bigo ("completed" / "Hoàn thành") and sends bill for the 1st time -> MUST AUTO-APPROVE & CREDIT!
+    const firstConfirmedFirst = await processor.handleImageMessage({
+      group: g,
+      senderZaloId: "u-idol-1",
+      senderName: "Idol A",
+      imageBuffer: Buffer.from("img-case1-confirmed-first"),
+      preParsed: makeReceipt({
+        bigoId: "FIRST99",
+        beansAmount: 21_000,
+        usdAmount: 100,
+        transferTime: "2026-12-02 09:00:00",
+        bigoOrderStatus: "completed",
+      }),
+    });
+    assert.equal(firstConfirmedFirst.bigoOrder?.status, "verifying");
+    const case1Res = bigo.submitVerificationResult(firstConfirmedFirst.bigoOrder!.id, {
+      verified: true,
+      bigoId: "FIRST99",
+      beansAmount: 21_000,
+      usdAmount: 100,
+      orderTime: "2026-12-02 09:00:00",
+      portalStatus: "Hoàn thành",
+      matchedCards: [
+        {
+          bigoId: "FIRST99",
+          beansAmount: 21_000,
+          usdAmount: 100,
+          orderTime: "2026-12-02 09:00:00",
+          portalStatus: "Hoàn thành",
+        },
+      ],
+    });
+    assert.equal(case1Res.order.status, "approved");
+    assert.ok(case1Res.zaloReplyText?.includes("Rút đậu: FIRST99"));
+    assert.equal(ledger.getCurrentBalance(g.id), 2_600_000);
+
+    // Seed normal $200 order at 10:00:00 ("under_review" -> approved)
+    const ord10 = await processor.handleImageMessage({
+      group: g,
+      senderZaloId: "u-idol-2",
+      senderName: "Idol B",
+      imageBuffer: Buffer.from("img-ord-10am-review"),
+      preParsed: makeReceipt({
+        bigoId: "IDOL88",
+        beansAmount: 42_000,
+        usdAmount: 200,
+        transferTime: "2026-12-02 10:00:00",
+        bigoOrderStatus: "under_review",
+      }),
+    });
+    const ord10Verified = bigo.submitVerificationResult(ord10.bigoOrder!.id, {
+      verified: true,
+      bigoId: "IDOL88",
+      beansAmount: 42_000,
+      usdAmount: 200,
+      orderTime: "2026-12-02 10:00:00",
+      portalStatus: "Đang chờ xem xét",
+    });
+    assert.equal(ord10Verified.order.status, "approved");
+    const balAfterOrd10 = ledger.getCurrentBalance(g.id);
+    assert.equal(balAfterOrd10, 2_600_000 + 5_200_000);
+
+    // CASE 2A (Pre-Extension fast path): Idol sends 2nd confirmation bill WITH same orderTime ("completed", different imageHash)
+    // -> status="duplicate", 0 VND added, exact reply "Cảm ơn đã xác nhận đơn!"
+    const case2a = await processor.handleImageMessage({
+      group: g,
+      senderZaloId: "u-idol-2",
+      senderName: "Idol B",
+      imageBuffer: Buffer.from("img-ord-10am-confirmed-screenshot"),
+      preParsed: makeReceipt({
+        bigoId: "IDOL88",
+        beansAmount: 42_000,
+        usdAmount: 200,
+        transferTime: "2026-12-02 10:00:00",
+        bigoOrderStatus: "completed",
+      }),
+    });
+    assert.equal(case2a.replyText, "Cảm ơn đã xác nhận đơn!");
+    assert.equal(case2a.bigoOrder?.status, "duplicate");
+    assert.equal(case2a.bigoOrder?.vndAmount, 0);
+    assert.equal(ledger.getCurrentBalance(g.id), balAfterOrd10);
+
+    // Duplicate order CANNOT be manually approved!
+    assert.throws(() => {
+      bigo.reviewOrderManual(case2a.bigoOrder!.id, {
+        status: "approved",
+        reviewerName: "ADM",
+      });
+    }, /không thể duyệt lại/);
+
+    // Forwarding the exact same 2nd confirmation photo again (identical imageHash) -> instant polite reply without crediting!
+    const case2aRepeat = await processor.handleImageMessage({
+      group: g,
+      senderZaloId: "u-idol-2",
+      senderName: "Idol B",
+      imageBuffer: Buffer.from("img-ord-10am-confirmed-screenshot"),
+      preParsed: makeReceipt({ bigoId: "SHOULD_NOT_BE_USED" }),
+    });
+    assert.equal(case2aRepeat.replyText, "Cảm ơn đã xác nhận đơn!");
+    assert.equal(ledger.getCurrentBalance(g.id), balAfterOrd10);
+
+    // CASE 2B (Extension set-difference): Idol sends 2nd confirmation bill WITHOUT orderTime (or with completion time 10:05:00)
+    // and bigo.tv ONLY has the already-paid 10:00:00 card -> status="duplicate", 0 VND added, "Cảm ơn đã xác nhận đơn!"
+    const case2bIn = await processor.handleImageMessage({
+      group: g,
+      senderZaloId: "u-idol-2",
+      senderName: "Idol B",
+      imageBuffer: Buffer.from("img-ord-10am-confirmed-no-time"),
+      preParsed: makeReceipt({
+        bigoId: "IDOL88",
+        beansAmount: 42_000,
+        usdAmount: 200,
+        transferTime: null,
+        bigoOrderStatus: "completed",
+      }),
+    });
+    assert.equal(case2bIn.bigoOrder?.status, "verifying");
+    const case2bRes = bigo.submitVerificationResult(case2bIn.bigoOrder!.id, {
+      verified: true,
+      bigoId: "IDOL88",
+      beansAmount: 42_000,
+      usdAmount: 200,
+      orderTime: "2026-12-02 10:00:00",
+      portalStatus: "Hoàn thành",
+      matchedCards: [
+        {
+          bigoId: "IDOL88",
+          beansAmount: 42_000,
+          usdAmount: 200,
+          orderTime: "2026-12-02 10:00:00",
+          portalStatus: "Hoàn thành",
+        },
+      ],
+    });
+    assert.equal(case2bRes.order.status, "duplicate");
+    assert.equal(case2bRes.entry, null);
+    assert.equal(case2bRes.zaloReplyText, "Cảm ơn đã xác nhận đơn!");
+    assert.equal(ledger.getCurrentBalance(g.id), balAfterOrd10);
+
+    // CASE 2C: Re-sending an "under_review" screenshot (cropped differently, NOT a confirmation bill) -> keeps duplicate warning!
+    const case2c = await processor.handleImageMessage({
+      group: g,
+      senderZaloId: "u-idol-2",
+      senderName: "Idol B",
+      imageBuffer: Buffer.from("img-ord-10am-review-recrop"),
+      preParsed: makeReceipt({
+        bigoId: "IDOL88",
+        beansAmount: 42_000,
+        usdAmount: 200,
+        transferTime: "2026-12-02 10:00:00",
+        bigoOrderStatus: "under_review",
+      }),
+    });
+    assert.equal(
+      case2c.replyText,
+      `⚠️ Đơn rút đậu này đã được tính tiền trước đó (#${ord10.bigoOrder!.shortCode}).`
+    );
+    assert.equal(case2c.bigoOrder?.status, "duplicate");
+    assert.equal(ledger.getCurrentBalance(g.id), balAfterOrd10);
+
+    // CASE 3: Same day 2nd $200 order at 14:00:00 WITH orderTime matching unpaid card -> AUTO-APPROVES & CREDITS!
+    const ord14 = await processor.handleImageMessage({
+      group: g,
+      senderZaloId: "u-idol-2",
+      senderName: "Idol B",
+      imageBuffer: Buffer.from("img-ord-14pm-new"),
+      preParsed: makeReceipt({
+        bigoId: "IDOL88",
+        beansAmount: 42_000,
+        usdAmount: 200,
+        transferTime: "2026-12-02 14:00:00",
+        bigoOrderStatus: "under_review",
+      }),
+    });
+    const case3Res = bigo.submitVerificationResult(ord14.bigoOrder!.id, {
+      verified: true,
+      bigoId: "IDOL88",
+      beansAmount: 42_000,
+      usdAmount: 200,
+      orderTime: "2026-12-02 14:00:00",
+      portalStatus: "Đang chờ xem xét",
+      matchedCards: [
+        {
+          bigoId: "IDOL88",
+          beansAmount: 42_000,
+          usdAmount: 200,
+          orderTime: "2026-12-02 14:00:00",
+          portalStatus: "Đang chờ xem xét",
+        },
+        {
+          bigoId: "IDOL88",
+          beansAmount: 42_000,
+          usdAmount: 200,
+          orderTime: "2026-12-02 10:00:00",
+          portalStatus: "Hoàn thành",
+        },
+      ],
+    });
+    assert.equal(case3Res.order.status, "approved");
+    assert.ok(case3Res.zaloReplyText?.includes("Rút đậu: IDOL88"));
+    const balAfterOrd14 = ledger.getCurrentBalance(g.id);
+    assert.equal(balAfterOrd14, balAfterOrd10 + 5_200_000);
+
+    // CASE 4A (Ambiguous): 3rd $200 card exists at 15:00:00 (unpaid) alongside paid 14:00:00,
+    // AND screenshot has NO orderTime -> MUST HOLD IN 'pending' for ADM (neither auto-credited nor dropped)!
+    const case4aIn = await processor.handleImageMessage({
+      group: g,
+      senderZaloId: "u-idol-2",
+      senderName: "Idol B",
+      imageBuffer: Buffer.from("img-case4a-ambiguous-no-time"),
+      preParsed: makeReceipt({
+        bigoId: "IDOL88",
+        beansAmount: 42_000,
+        usdAmount: 200,
+        transferTime: null,
+        bigoOrderStatus: "completed",
+      }),
+    });
+    const case4aRes = bigo.submitVerificationResult(case4aIn.bigoOrder!.id, {
+      verified: true,
+      bigoId: "IDOL88",
+      beansAmount: 42_000,
+      usdAmount: 200,
+      orderTime: "2026-12-02 15:00:00",
+      portalStatus: "Đang chờ xem xét",
+      matchedCards: [
+        {
+          bigoId: "IDOL88",
+          beansAmount: 42_000,
+          usdAmount: 200,
+          orderTime: "2026-12-02 15:00:00",
+          portalStatus: "Đang chờ xem xét",
+        },
+        {
+          bigoId: "IDOL88",
+          beansAmount: 42_000,
+          usdAmount: 200,
+          orderTime: "2026-12-02 14:00:00",
+          portalStatus: "Hoàn thành",
+        },
+      ],
+    });
+    assert.equal(case4aRes.order.status, "pending");
+    assert.equal(case4aRes.entry, null);
+    assert.ok(case4aRes.zaloReplyText?.includes(`duyet ${case4aIn.bigoOrder!.shortCode}`));
+    assert.ok(case4aRes.zaloReplyText?.includes(`huy ${case4aIn.bigoOrder!.shortCode}`));
+    assert.equal(ledger.getCurrentBalance(g.id), balAfterOrd14);
+
+    // CASE 4B (Pagination blindspot guard): bigo.tv page 1 ONLY returned unpaid 16:00:00 (earlier paid orders
+    // scrolled onto page 2!), and screenshot has NO orderTime -> SQLite 72h guard STILL holds in 'pending'!
+    const case4bIn = await processor.handleImageMessage({
+      group: g,
+      senderZaloId: "u-idol-2",
+      senderName: "Idol B",
+      imageBuffer: Buffer.from("img-case4b-pagination-blindspot"),
+      preParsed: makeReceipt({
+        bigoId: "IDOL88",
+        beansAmount: 42_000,
+        usdAmount: 200,
+        transferTime: null,
+        bigoOrderStatus: "completed",
+      }),
+    });
+    const case4bRes = bigo.submitVerificationResult(case4bIn.bigoOrder!.id, {
+      verified: true,
+      bigoId: "IDOL88",
+      beansAmount: 42_000,
+      usdAmount: 200,
+      orderTime: "2026-12-02 16:00:00",
+      portalStatus: "Đang chờ xem xét",
+      matchedCards: [
+        {
+          bigoId: "IDOL88",
+          beansAmount: 42_000,
+          usdAmount: 200,
+          orderTime: "2026-12-02 16:00:00",
+          portalStatus: "Đang chờ xem xét",
+        },
+      ],
+    });
+    assert.equal(case4bRes.order.status, "pending");
+    assert.equal(case4bRes.entry, null);
+    assert.equal(ledger.getCurrentBalance(g.id), balAfterOrd14);
+
+    // If ADM confirms it IS the new order via manual approve -> credits cleanly without UNIQUE collision!
+    const manualOk = bigo.reviewOrderManual(case4bIn.bigoOrder!.id, {
+      status: "approved",
+      reviewerName: "Nguyễn Duy Tùng",
+    });
+    assert.equal(manualOk?.order.status, "approved");
+    const balAfterManual = ledger.getCurrentBalance(g.id);
+    assert.equal(balAfterManual, balAfterOrd14 + 5_200_000);
+
+    // CASE 5: Old paid order rolled off bigo.tv date filter -> Extension posts verified: false,
+    // idol sent a confirmation bill ("completed") -> status="duplicate", "Cảm ơn đã xác nhận đơn!" (NOT "không được ghi nhận"!)
+    const oldOrd = await processor.handleImageMessage({
+      group: g,
+      senderZaloId: "u-idol-3",
+      senderName: "Idol C",
+      imageBuffer: Buffer.from("img-old-order-50"),
+      preParsed: makeReceipt({
+        bigoId: "OLD777",
+        beansAmount: 10_500,
+        usdAmount: 50,
+        transferTime: "2026-11-25 11:00:00",
+        bigoOrderStatus: "under_review",
+      }),
+    });
+    bigo.submitVerificationResult(oldOrd.bigoOrder!.id, {
+      verified: true,
+      bigoId: "OLD777",
+      beansAmount: 10_500,
+      usdAmount: 50,
+      orderTime: "2026-11-25 11:00:00",
+      portalStatus: "Đang chờ xem xét",
+    });
+    const balAfterOld = ledger.getCurrentBalance(g.id);
+    assert.equal(balAfterOld, balAfterManual + 1_250_000);
+
+    // Idol sends confirmation screenshot without orderTime after the old order rolled off bigo.tv
+    const case5In = await processor.handleImageMessage({
+      group: g,
+      senderZaloId: "u-idol-3",
+      senderName: "Idol C",
+      imageBuffer: Buffer.from("img-old-order-50-confirmed-late"),
+      preParsed: makeReceipt({
+        bigoId: "OLD777",
+        beansAmount: 10_500,
+        usdAmount: 50,
+        transferTime: null,
+        bigoOrderStatus: "completed",
+      }),
+    });
+    const case5Res = bigo.submitVerificationResult(case5In.bigoOrder!.id, {
+      verified: false,
+      reason: "Không tìm thấy đơn trên web bigo.tv (ngoài bộ lọc ngày)",
+    });
+    assert.equal(case5Res.order.status, "duplicate");
+    assert.equal(case5Res.entry, null);
+    assert.equal(case5Res.zaloReplyText, "Cảm ơn đã xác nhận đơn!");
+    assert.equal(ledger.getCurrentBalance(g.id), balAfterOld);
+  } finally {
+    db.close();
+    fs.rmSync(tempUploads, { recursive: true, force: true });
+  }
+});

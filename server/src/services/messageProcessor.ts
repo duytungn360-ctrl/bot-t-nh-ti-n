@@ -16,7 +16,12 @@ import {
   formatUsdAmount,
 } from "./beanRate.js";
 import type { BcmsService } from "./bcmsService.js";
-import { isBeanEmojiGroup, type BigoService } from "./bigoService.js";
+import {
+  BIGO_CONFIRM_DUPLICATE_REPLY,
+  isBeanEmojiGroup,
+  isPortalStatusCompleted,
+  type BigoService,
+} from "./bigoService.js";
 import {
   isBotMentioned,
   parseCtvCommand,
@@ -1822,7 +1827,10 @@ export class MessageProcessor {
         const dupReply =
           existingBigoImage.status === "verifying"
             ? `⏳ Đơn rút đậu này đang được đối chiếu trên web Bigo (#${existingBigoImage.shortCode}), anh/chị đợi vài giây nhé!`
-            : `⚠️ Đơn rút đậu này đã được tính tiền trước đó (#${existingBigoImage.shortCode}).`;
+            : existingBigoImage.status === "duplicate" &&
+                existingBigoImage.rejectReason?.startsWith("Bill xác nhận")
+              ? BIGO_CONFIRM_DUPLICATE_REPLY
+              : `⚠️ Đơn rút đậu này đã được tính tiền trước đó (#${existingBigoImage.shortCode}).`;
         return {
           replyText: dupReply,
           bigoOrder: existingBigoImage,
@@ -1882,19 +1890,42 @@ export class MessageProcessor {
         beansAmount: parsedAI.beansAmount,
       });
       if (dupOrder) {
-        this.ledger.addLog(
-          "warn",
-          "bigo.duplicate_order",
-          `Chặn trùng đơn rút đậu ${bigoId} ($${formatUsdAmount(usdAmount)}) trùng #${dupOrder.shortCode} (status=${dupOrder.status})`,
-          ctx.group.id
-        );
-        const dupReply =
-          dupOrder.status === "verifying"
-            ? `⏳ Đơn rút đậu này đang được đối chiếu trên web Bigo (#${dupOrder.shortCode}), anh/chị đợi vài giây nhé!`
-            : `⚠️ Đơn rút đậu này đã được tính tiền trước đó (#${dupOrder.shortCode}).`;
+        if (dupOrder.status === "verifying") {
+          this.ledger.addLog(
+            "warn",
+            "bigo.duplicate_order",
+            `Chặn trùng đơn rút đậu ${bigoId} ($${formatUsdAmount(usdAmount)}) trùng #${dupOrder.shortCode} (status=verifying)`,
+            ctx.group.id
+          );
+          return {
+            replyText: `⏳ Đơn rút đậu này đang được đối chiếu trên web Bigo (#${dupOrder.shortCode}), anh/chị đợi vài giây nhé!`,
+            bigoOrder: dupOrder,
+            parsedAI,
+          };
+        }
+
+        const isConfirmationBill =
+          parsedAI.bigoOrderStatus === "completed" ||
+          (parsedAI.bigoOrderStatus !== "under_review" &&
+            Boolean(dupOrder.portalStatus && isPortalStatusCompleted(dupOrder.portalStatus)));
+
+        const recordedDup = this.bigo.recordDuplicateOrder({
+          group: ctx.group,
+          senderZaloId: ctx.senderZaloId,
+          senderName: ctx.senderName,
+          parsedAI,
+          imagePath: filename,
+          imageHash,
+          sourceMessageId: ctx.sourceMessageId ?? null,
+          duplicateOfShortCode: dupOrder.shortCode,
+          portalStatus: dupOrder.portalStatus,
+          portalNickname: dupOrder.portalNickname,
+          portalVerified: dupOrder.portalVerified,
+          isConfirmationBill,
+        });
         return {
-          replyText: dupReply,
-          bigoOrder: dupOrder,
+          replyText: recordedDup.zaloReplyText,
+          bigoOrder: recordedDup.order,
           parsedAI,
         };
       }

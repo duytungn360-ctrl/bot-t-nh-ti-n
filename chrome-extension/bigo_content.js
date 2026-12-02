@@ -7,7 +7,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.10";
+  const SCRIPT_VERSION = "2.8.11";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -233,7 +233,7 @@
     return matches[0];
   }
 
-  function findMatchingCard(cards, order) {
+  function findAllMatchingCards(cards, order) {
     const targetIdNorm = normalizeId(order.bigoId);
     const targetUsd = Number(order.usdAmount);
     const targetBeans = Number(order.beansAmount || 0);
@@ -247,7 +247,10 @@
       return true;
     });
     if (exactMatches.length > 0) {
-      return pickBestTimeMatch(exactMatches, targetTime);
+      return {
+        hit: pickBestTimeMatch(exactMatches, targetTime),
+        matches: exactMatches,
+      };
     }
 
     // Tier 2: Blurry beans digit typo recovery ONLY (exact Bigo ID + exact USD + exact orderTime OR standard 210 beans/USD)
@@ -259,11 +262,19 @@
       return c.beansAmount === expectedBeans;
     });
     if (beansTypoMatches.length === 1) {
-      return beansTypoMatches[0];
+      return {
+        hit: beansTypoMatches[0],
+        matches: beansTypoMatches,
+      };
     }
     if (beansTypoMatches.length > 1 && targetTime) {
       const exactTimeHit = beansTypoMatches.find((m) => m.orderTime === targetTime);
-      if (exactTimeHit) return exactTimeHit;
+      if (exactTimeHit) {
+        return {
+          hit: exactTimeHit,
+          matches: beansTypoMatches,
+        };
+      }
     }
 
     // Tier 3: Ultra-safe blurry 1-char confusable Bigo ID recovery (0<->O, 1<->l<->I, 5<->S, 8<->B, 2<->Z)
@@ -277,11 +288,14 @@
         return ocrConfusableSkeleton(c.bigoIdNorm) === targetSkel;
       });
       if (fuzzyMatches.length === 1) {
-        return fuzzyMatches[0];
+        return {
+          hit: fuzzyMatches[0],
+          matches: fuzzyMatches,
+        };
       }
     }
 
-    return null;
+    return { hit: null, matches: [] };
   }
 
   function parsePortalDateMs(rawTime) {
@@ -451,10 +465,11 @@
 
     // 1. Immediate scan of currently rendered cards
     let cards = parseWithdrawCards();
-    let hit = findMatchingCard(cards, order);
-    if (hit) {
+    let matchResult = findAllMatchingCards(cards, order);
+    if (matchResult.hit) {
       return {
-        hit,
+        hit: matchResult.hit,
+        matches: matchResult.matches,
         needsReloadFirst: false,
         scannedCount: cards.length,
         newestTime: cards[0]?.orderTime || "",
@@ -479,6 +494,7 @@
     ) {
       return {
         hit: null,
+        matches: [],
         needsReloadFirst: true,
         scannedCount: cards.length,
         newestTime: cards[0]?.orderTime || "",
@@ -554,10 +570,11 @@
           80
         );
         cards = parseWithdrawCards();
-        hit = findMatchingCard(cards, order);
-        if (hit) {
+        matchResult = findAllMatchingCards(cards, order);
+        if (matchResult.hit) {
           return {
-            hit,
+            hit: matchResult.hit,
+            matches: matchResult.matches,
             needsReloadFirst: false,
             scannedCount: cards.length,
             newestTime: cards[0]?.orderTime || "",
@@ -587,10 +604,11 @@
             100
           );
           cards = parseWithdrawCards();
-          hit = findMatchingCard(cards, order);
-          if (hit) {
+          matchResult = findAllMatchingCards(cards, order);
+          if (matchResult.hit) {
             return {
-              hit,
+              hit: matchResult.hit,
+              matches: matchResult.matches,
               needsReloadFirst: false,
               scannedCount: cards.length,
               newestTime: cards[0]?.orderTime || "",
@@ -635,6 +653,7 @@
 
     return {
       hit: null,
+      matches: [],
       needsReloadFirst: false,
       scannedCount,
       newestTime,
@@ -682,10 +701,17 @@
       reason: `Không tìm thấy đơn rút đậu khớp ${order.bigoId} ($${order.usdAmount}) trên web bigo.tv${scanRangeNote}.`,
     });
     if (res.ok) {
-      setStatus(
-        `⚠️ Không tìm thấy đơn ${order.bigoId} ($${order.usdAmount}) trên web Bigo — đã báo chờ ADM duyệt!`,
-        "warn"
-      );
+      if (res.data?.order?.status === "duplicate") {
+        setStatus(
+          `ℹ️ Bill xác nhận đơn cũ đã tính tiền (${order.bigoId} • $${order.usdAmount}) — đã cảm ơn trên Zalo (0đ)!`,
+          "ok"
+        );
+      } else {
+        setStatus(
+          `⚠️ Không tìm thấy đơn ${order.bigoId} ($${order.usdAmount}) trên web Bigo — đã báo chờ ADM duyệt!`,
+          "warn"
+        );
+      }
     } else {
       // Transient backend error -> release lock so next 6s poll retries cleanly!
       handledOrderIds.delete(order.id);
@@ -740,6 +766,16 @@
     const scan = await scanAndScrollForOrder(order, { allowScrollOld: true });
     if (scan.hit) {
       const hit = scan.hit;
+      const matchedCards = (Array.isArray(scan.matches) && scan.matches.length > 0 ? scan.matches : [hit])
+        .slice(0, 20)
+        .map((c) => ({
+          bigoId: c.bigoId,
+          beansAmount: c.beansAmount,
+          usdAmount: c.usdAmount,
+          orderTime: c.orderTime,
+          portalStatus: c.portalStatus,
+          portalNickname: c.nickname,
+        }));
       hit.cardEl.scrollIntoView({ behavior: "smooth", block: "center" });
       hit.cardEl.style.outline = "2.5px solid #10b981";
       hit.cardEl.style.borderRadius = "10px";
@@ -752,13 +788,27 @@
         orderTime: hit.orderTime,
         portalStatus: hit.portalStatus,
         portalNickname: hit.nickname,
+        matchedCards,
       });
 
       if (res.ok) {
-        setStatus(
-          `✅ Đã đối chiếu khớp ${hit.bigoId} ($${hit.usdAmount} • ${hit.portalStatus}) & báo công nợ về Zalo!`,
-          "ok"
-        );
+        const resultStatus = res.data?.order?.status;
+        if (resultStatus === "duplicate") {
+          setStatus(
+            `ℹ️ Bill xác nhận trùng đơn đã tính tiền (${hit.bigoId} • $${hit.usdAmount}) — đã cảm ơn trên Zalo (0đ)!`,
+            "ok"
+          );
+        } else if (resultStatus === "pending") {
+          setStatus(
+            `⚠️ Đơn ${hit.bigoId} ($${hit.usdAmount}) cần ADM xác nhận (có cả đơn cũ & mới) — đã báo về Zalo!`,
+            "warn"
+          );
+        } else {
+          setStatus(
+            `✅ Đã đối chiếu khớp ${hit.bigoId} ($${hit.usdAmount} • ${hit.portalStatus}) & báo công nợ về Zalo!`,
+            "ok"
+          );
+        }
       } else {
         // Release so next 6s poll retries cleanly instead of silently dropping!
         handledOrderIds.delete(order.id);

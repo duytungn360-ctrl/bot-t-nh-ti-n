@@ -867,9 +867,13 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
                       <div className="font-bold text-slate-900">
                         ${o.usdAmount} × {o.rateUsed ? formatNumber(o.rateUsed) : "—"}
                       </div>
-                      <div className="font-bold text-emerald-700">
-                        {o.vndAmount > 0 ? `+${formatVnd(o.vndAmount)}` : "—"}
-                      </div>
+                      {o.status === "duplicate" ? (
+                        <div className="text-[11px] font-medium text-sky-600">0 đ (không cộng)</div>
+                      ) : (
+                        <div className="font-bold text-emerald-700">
+                          {o.vndAmount > 0 ? `+${formatVnd(o.vndAmount)}` : "—"}
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 pr-3 align-top">
                       {o.status === "approved" ? (
@@ -889,6 +893,11 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
                           <AlertTriangle className="h-3.5 w-3.5" />
                           Chờ ADM duyệt
                         </span>
+                      ) : o.status === "duplicate" ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-sky-50 px-2.5 py-0.5 text-[11px] font-semibold text-sky-700">
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          Bill xác nhận (trùng)
+                        </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-600">
                           <XCircle className="h-3.5 w-3.5" />
@@ -896,7 +905,13 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
                         </span>
                       )}
                       {o.rejectReason && (
-                        <p className="mt-1 max-w-xs text-[11px] text-amber-700">{o.rejectReason}</p>
+                        <p
+                          className={`mt-1 max-w-xs text-[11px] ${
+                            o.status === "duplicate" ? "text-sky-700" : "text-amber-700"
+                          }`}
+                        >
+                          {o.rejectReason}
+                        </p>
                       )}
                     </td>
                     <td className="py-3 text-right align-top">

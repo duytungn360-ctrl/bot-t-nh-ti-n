@@ -112,7 +112,7 @@ const BILL_RESPONSE_SCHEMA: Schema = {
       enum: ["under_review", "completed", "rejected", "unknown"],
       nullable: true,
       description:
-        "Chỉ dùng khi documentType='bigo_bean_withdraw': 'under_review' nếu ghi 'Đơn đặt đang được xem xét' / 'Chờ xem xét' / 'Đang xử lý', 'completed' nếu đã hoàn tất/đã thanh toán, 'rejected' nếu đã hủy/từ chối, 'unknown' nếu không rõ.",
+        "Chỉ dùng khi documentType='bigo_bean_withdraw': 'under_review' nếu ghi 'Đơn đặt đang được xem xét' / 'Chờ xem xét' / 'Đang xử lý', 'completed' nếu ghi 'Đã hoàn thành' / 'Hoàn thành' / 'Đã xác nhận' / 'Đã hoàn tất' / 'Đã thanh toán' / 'Thành công' / 'Completed' / 'Confirmed' / 'Paid' / 'Success', 'rejected' nếu đã hủy/từ chối, 'unknown' nếu không rõ.",
     },
     confidence: {
       type: Type.NUMBER,
@@ -143,7 +143,7 @@ const SYSTEM_PROMPT = `Bạn là chuyên gia OCR tài chính chuyên đọc 3 lo
 Quy tắc BẮT BUỘC:
 1. Nếu ảnh KHÔNG phải (A), (B) hay (C) — đặc biệt là thẻ mã QR nhận tiền (có logo VietQR / Napas 247, mã QR vuông kèm STK, nút "+ Thêm số tiền" / "Lưu ảnh" / "Chia sẻ mã QR"), ảnh số tài khoản, ảnh đồ ăn, hóa đơn giấy, ảnh chat thường, meme/selfie -> BẮT BUỘC đặt documentType = "none", isTransferBill = false.
 2. Với transfer_bill: phân biệt thật kỹ màn hình "Chuyển khoản thành công" (transferStatus = "success") với màn hình "Xác nhận thông tin trước khi chuyển / Nhập OTP" (transferStatus = "pending"). Đọc chính xác số tiền VNĐ nguyên dương, mã giao dịch, tên & STK người nhận.
-3. Với bigo_bean_withdraw: đọc CHÍNH XÁC tuyệt đối Bigo ID ở mục "Tài khoản rút tiền" (bigoId, giữ nguyên chữ hoa/thường và số, ví dụ "BO8386"), số đậu ở "Rút toàn bộ số đậu" (beansAmount, ví dụ 4830), số đô ở "Số tiền phải thanh toán" (usdAmount, ví dụ "$ 23.00" -> 23), "Chọn đại lý nạp" (bigoResellerName, ví dụ "HỒ LY"), và "Thời gian đơn đặt" (transferTime, ví dụ "2026-11-28 12:51:22"). Lưu ý trạng thái "Đơn đặt đang được xem xét" là hợp lệ bình thường -> bigoOrderStatus = "under_review".
+3. Với bigo_bean_withdraw: đọc CHÍNH XÁC tuyệt đối Bigo ID ở mục "Tài khoản rút tiền" (bigoId, giữ nguyên chữ hoa/thường và số, ví dụ "BO8386"), số đậu ở "Rút toàn bộ số đậu" (beansAmount, ví dụ 4830), số đô ở "Số tiền phải thanh toán" (usdAmount, ví dụ "$ 23.00" -> 23), "Chọn đại lý nạp" (bigoResellerName, ví dụ "HỒ LY"), và "Thời gian đơn đặt" (transferTime, ví dụ "2026-11-28 12:51:22"). Phân biệt kỹ trạng thái đơn: "Đơn đặt đang được xem xét" / "Đang xử lý" -> bigoOrderStatus = "under_review"; còn "Đã hoàn thành" / "Hoàn thành" / "Đã xác nhận" / "Đã thanh toán" / "Đã hoàn tất" / "Thành công" / "Completed" -> bigoOrderStatus = "completed".
 4. Với po_usd_transfer (PingPong / Payoneer USD):
    - Đọc CHÍNH XÁC số USD vào usdAmount (VD "6,415.00 USD" -> 6415, "54,674.00 USD" -> 54674, "3,391.00 USD" -> 3391, "6,415.50 USD" -> 6415.5). Đặt currency = "USD", amount = null.
    - Màn hình có dấu tích + "Payment submitted" hoặc "Payment successful! Funds will arrive shortly!" / "Completed" là ĐÃ CHUYỂN THÀNH CÔNG -> transferStatus = "success".

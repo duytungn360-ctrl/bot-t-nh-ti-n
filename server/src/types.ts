@@ -17,7 +17,7 @@ export interface BeanRateTier {
   label?: string;
 }
 
-export type BigoWithdrawStatus = "verifying" | "pending" | "approved" | "rejected";
+export type BigoWithdrawStatus = "verifying" | "pending" | "approved" | "rejected" | "duplicate";
 
 export interface BigoWithdrawOrder {
   id: string;
