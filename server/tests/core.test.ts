@@ -3624,6 +3624,43 @@ test("Đập thụ inline rate: 'abc 10k 320' & 'abc\\n10k 320' work without pre
       "Đập thụ:\nabc 10,000\n10,000 * 320 = -3,200,000 đ\nCòn nợ: -6,400,000 đ"
     );
     assert.equal(ledger.getCurrentBalance(thuKieu2.id), -6_400_000);
+
+    // 🫘 group ("🫘 Nhung Vicky Rút đậu") with thuRate === 0 ALSO supports Đập thụ (inline rate + VietQR!)
+    const beanThuGroup = ledger.upsertGroup({
+      zaloGroupId: "bean-thu-inline-1",
+      name: "🫘 Nhung Vicky Rút đậu",
+      isActive: true,
+    });
+    ledger.updateGroup(beanThuGroup.id, {
+      payoutBankCode: "MB",
+      payoutBankName: "MB Bank",
+      payoutAccountNumber: "0943255559",
+      payoutAccountName: "NHUNG VICKY",
+    });
+    const rBeanInline = await processor.handleTextMessage({
+      group: ledger.getGroupById(beanThuGroup.id)!,
+      senderZaloId: "adm-tung",
+      senderName: "Nguyễn Duy Tùng",
+      text: "abc 10k 320",
+      skipRemoteQr: true,
+    });
+    assert.equal(
+      rBeanInline.replyText,
+      "Đập thụ:\nabc 10,000\n10,000 * 320 = 3,200,000 đ\nDư: 3,200,000 đ"
+    );
+    assert.ok(rBeanInline.attachmentPath && fs.existsSync(rBeanInline.attachmentPath));
+    assert.equal(ledger.getCurrentBalance(beanThuGroup.id), 3_200_000);
+
+    // Non-admin customer in 🫘 group still CANNOT invent inline rate!
+    const rBeanCustDenied = await processor.handleTextMessage({
+      group: ledger.getGroupById(beanThuGroup.id)!,
+      senderZaloId: "cust-nhung",
+      senderName: "Nhung",
+      text: "abc 10k 320",
+      skipRemoteQr: true,
+    });
+    assert.equal(rBeanCustDenied.ignored, true);
+    assert.equal(ledger.getCurrentBalance(beanThuGroup.id), 3_200_000);
   } finally {
     db.close();
     fs.rmSync(tempUploads, { recursive: true, force: true });

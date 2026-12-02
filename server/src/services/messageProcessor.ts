@@ -608,14 +608,17 @@ export class MessageProcessor {
       const bankHandled = await this.handleBeanGroupBankMessages(ctx, isAdmin);
       if (bankHandled) return bankHandled;
 
-      // "Đập thụ" calculation in Thụ groups (or any group with `thuRate > 0`):
+      // "Đập thụ" calculation in Thụ groups, 🫘 groups, or any group with `thuRate > 0`:
       //  - Standard 2-line `abc\n10k` uses group's configured `thuRate`.
       //  - Inline-rate shorthand `abc 10k 320` or `abc\n10k 320` (STRICTLY ADM-only for security!)
       //    works even when `thuRate === 0` (no need to set group rate first!).
       //  - Kiểu 1 (thuMode === "credit"): Khách bán thụ cho ADM -> + tiền (+ total-balance VietQR if STK saved!)
       //  - Kiểu 2 (thuMode === "debit", VD "Thụ ĐLKC CƯỜNG VIUU"): ADM bán thụ cho Khách -> CHỈ ADM nhắn mới tính - tiền!
       const isThuEligibleGroup =
-        ctx.group.thuRate > 0 || isThuGroupName(ctx.group.name) || ctx.group.thuMode === "debit";
+        ctx.group.thuRate > 0 ||
+        isThuGroupName(ctx.group.name) ||
+        isBeanEmojiGroup(ctx.group.name) ||
+        ctx.group.thuMode === "debit";
       if (ctx.group.isActive && isThuEligibleGroup && !parseCustomerBankAccountMessage(ctx.text)) {
         const dapThu = parseDapThuMessage(ctx.text);
         if (dapThu) {
