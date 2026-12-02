@@ -388,6 +388,7 @@ export const api = {
     }),
   updateBigoUnconfirmedConfig: (body: {
     enabled?: boolean;
+    autoFollowUpOfficialReview?: boolean;
     firstDelayMinutes?: number;
     repeatIntervalMinutes?: number;
     maxReminders?: number;

@@ -40,7 +40,8 @@ export type ParsedCtvCommand =
   | { type: "approve_bill"; code: string }
   | { type: "cancel_code"; code: string }
   | { type: "check_bigo_unconfirmed" }
-  | { type: "toggle_bigo_unconfirmed_reminder"; enabled: boolean };
+  | { type: "toggle_bigo_unconfirmed_reminder"; enabled: boolean }
+  | { type: "toggle_bigo_auto_followup"; enabled: boolean };
 
 export interface MentionSpan {
   pos: number;
@@ -492,6 +493,12 @@ export function parseCtvCommand(
     }
     if (/^(?:tat|off)\s+nhac\s+(?:xac\s+nhan|bigo)$/.test(lower)) {
       return { type: "toggle_bigo_unconfirmed_reminder", enabled: false };
+    }
+    if (/^(?:bat|on)\s+(?:tu\s+)?(?:minh\s+)?theo\s+doi$/.test(lower)) {
+      return { type: "toggle_bigo_auto_followup", enabled: true };
+    }
+    if (/^(?:tat|off)\s+(?:tu\s+)?(?:minh\s+)?theo\s+doi$/.test(lower)) {
+      return { type: "toggle_bigo_auto_followup", enabled: false };
     }
     if (
       /^(?:(?:set|cai)\s+)?(?:che\s+do\s+)?(?:tic?k\s+(?:nhap|kieu\s*1|khach|duong|cong|credit)|nhap\s+tic?k)$/.test(

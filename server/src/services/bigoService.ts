@@ -178,6 +178,7 @@ export class BigoService {
   private lastBigoAlertMessage: string | null = null;
   private lastUnconfirmedSyncAtMs = 0;
   private manualUnconfirmedScanRequestedAtMs = 0;
+  private lastAutoFollowUpAtMs = 0;
   private readonly pendingVerifyWaiters = new Set<() => void>();
   private readonly unconfirmedQueueWaiters = new Set<() => void>();
 
@@ -1718,13 +1719,45 @@ export class BigoService {
     this.manualUnconfirmedScanRequestedAtMs = Date.now();
   }
 
+  public recordAutoFollowUpResult(params: {
+    bigoId: string;
+    usdAmount: number;
+    beansAmount?: number | null;
+    orderTime?: string | null;
+    portalOrderKey?: string | null;
+    portalNickname?: string | null;
+    succeeded: boolean;
+    detail?: string | null;
+  }): void {
+    const cleanId = String(params.bigoId || "").trim();
+    const usd = Number(params.usdAmount || 0);
+    const timePart = params.orderTime?.trim() ? ` • ${params.orderTime.trim()}` : "";
+    const nickPart = params.portalNickname?.trim() ? ` (${params.portalNickname.trim()})` : "";
+    if (params.succeeded) {
+      this.lastAutoFollowUpAtMs = Date.now();
+      this.ledger.addLog(
+        "info",
+        "bigo.auto_followup_done",
+        `Đã tự bấm "Từ mình theo dõi → Xác nhận" cho đơn Chờ đánh giá chính thức: ${cleanId}${nickPart} — $${formatUsdAmount(usd)}${timePart}`
+      );
+    } else {
+      this.ledger.addLog(
+        "warn",
+        "bigo.auto_followup_failed",
+        `Chưa bấm được "Từ mình theo dõi → Xác nhận" cho ${cleanId}${nickPart} ($${formatUsdAmount(usd)}${timePart}): ${params.detail?.trim() || "chưa rõ nguyên nhân"}`
+      );
+    }
+  }
+
   public getUnconfirmedScanHint(nowDate = new Date()): {
     reminderEnabled: boolean;
+    autoFollowUpOfficialReview: boolean;
     withinQuietHours: boolean;
     hasForceRequests: boolean;
     manualScanRequested: boolean;
     hasPrevMonthPending: boolean;
     lastSyncAt: string | null;
+    lastAutoFollowUpAt: string | null;
     pendingQueueCount: number;
   } {
     const cfg = this.config.getBigoUnconfirmedReminderConfig();
@@ -1751,6 +1784,7 @@ export class BigoService {
       this.manualUnconfirmedScanRequestedAtMs > this.lastUnconfirmedSyncAtMs;
     return {
       reminderEnabled: cfg.enabled,
+      autoFollowUpOfficialReview: cfg.autoFollowUpOfficialReview,
       withinQuietHours: isWithinQuietHours(nowDate, cfg),
       hasForceRequests: Number(forceRow?.cnt ?? 0) > 0,
       manualScanRequested,
@@ -1758,6 +1792,10 @@ export class BigoService {
       lastSyncAt:
         this.lastUnconfirmedSyncAtMs > 0
           ? new Date(this.lastUnconfirmedSyncAtMs).toISOString()
+          : null,
+      lastAutoFollowUpAt:
+        this.lastAutoFollowUpAtMs > 0
+          ? new Date(this.lastAutoFollowUpAtMs).toISOString()
           : null,
       pendingQueueCount: Number(queueRow?.cnt ?? 0),
     };

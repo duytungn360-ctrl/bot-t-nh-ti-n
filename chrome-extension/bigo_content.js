@@ -1,13 +1,15 @@
 /*
  * ZaloKC Secure Content Script for https://www.bigo.tv/static-fed/reseller/*
- * Strictly READ-ONLY verification on #/withdrawOrderList:
- *  - NEVER clicks approve, pay, reject, or any financial action buttons on bigo.tv!
- *  - Cross-verifies customer bean withdrawal receipts (Bigo ID + exact USD/Beans + Order Time).
+ *  - Priority 1 (100% Preemptive): Cross-verifies customer bean withdrawal receipts on #/withdrawOrderList
+ *    (Bigo ID + exact USD/Beans + Order Time) — NEVER clicks financial payout/approve buttons!
+ *  - Priority 2 (Idle-only): Automatically claims "Chờ đánh giá chính thức" orders via
+ *    "Từ mình theo dõi" -> "Xác nhận", yielding in <50ms if any withdrawal bill arrives.
+ *  - Priority 3 (Idle-only): Scans "Hóa đơn chưa được xác nhận" cards & captures cropped reminders.
  *  - Communicates ONLY with local 127.0.0.1:4000 via background.js with 256-bit X-Bridge-Token.
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.14";
+  const SCRIPT_VERSION = "2.8.15";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -86,9 +88,16 @@
   let unconfirmedSweepInFlight = false;
   let unconfirmedSweepAbort = false;
   let lastUnconfirmedSweepAtMs = 0;
+  let officialReviewInFlight = false;
+  let officialReviewAbort = false;
   const UNCONFIRMED_SWEEP_INTERVAL_MS = 15 * 60_000;
   const IDLE_AFTER_BILL_MS = 60_000;
   const STALE_BEFORE_UNCONF_SWEEP_MS = 3 * 60_000;
+  const IDLE_BEFORE_FOLLOWUP_MS = 8_000;
+  const IDLE_BEFORE_FOLLOWUP_RELOAD_MS = 45_000;
+  const STALE_BEFORE_FOLLOWUP_RELOAD_MS = 2.5 * 60_000;
+  const FOLLOWUP_COOLDOWN_MS = 60 * 60_000;
+  const locallyAttemptedFollowUpKeys = new Map(); // portalOrderKey -> attemptedAtMs
   const orderQueue = [];
   const handledOrderIds = new Map(); // orderId -> addedAtMs (auto-recovers if stuck >3m!)
 
@@ -169,7 +178,7 @@
         <div class="body">
           <div class="status ${statusTone}">${statusText}</div>
           <div style="font-size:10.5px;color:#64748b;margin-top:8px;text-align:center">
-            🔎 Chỉ đọc đối chiếu đơn rút đậu trên #/withdrawOrderList (không bấm duyệt)
+            🔎 Ưu tiên 100% đối chiếu rút đậu • Tự theo dõi đơn chờ duyệt &amp; nhắc xác nhận lúc rảnh
           </div>
         </div>
       </div>
@@ -197,6 +206,35 @@
       .replace(/Đ/g, "D")
       .replace(/đ/g, "d")
       .toLowerCase();
+  }
+
+  function isOnWithdrawOrderListRoute() {
+    const h = String(location.hash || "").toLowerCase();
+    return h.includes("withdraworderlist") && !h.includes("withdraworderlistdetail");
+  }
+
+  function isOnWithdrawOrderDetailRoute() {
+    return String(location.hash || "").toLowerCase().includes("withdraworderlistdetail");
+  }
+
+  function isLocallyFollowUpCoolingDown(portalOrderKey) {
+    if (!portalOrderKey) return true;
+    const ts = locallyAttemptedFollowUpKeys.get(portalOrderKey);
+    if (!ts) return false;
+    if (Date.now() - ts >= FOLLOWUP_COOLDOWN_MS) {
+      locallyAttemptedFollowUpKeys.delete(portalOrderKey);
+      return false;
+    }
+    return true;
+  }
+
+  function isPortalStatusOfficialReviewText(raw) {
+    const norm = normalizeStatusText(raw);
+    return (
+      norm.includes("cho danh gia chinh thuc") ||
+      norm.includes("official review") ||
+      norm.includes("awaiting official review")
+    );
   }
 
   function isPortalStatusUnconfirmedText(raw) {
@@ -1000,8 +1038,17 @@
       }
     }
 
-    if (!location.hash.includes("withdrawOrderList")) {
+    if (!isOnWithdrawOrderListRoute()) {
+      const cancelModalBtn = document.querySelector(".withdraw-follow-confirm .btns .btn.cancel");
+      if (cancelModalBtn) {
+        try {
+          cancelModalBtn.click();
+        } catch {
+          // ignore
+        }
+      }
       location.hash = "#/withdrawOrderList";
+      await waitForCondition(() => isOnWithdrawOrderListRoute(), 5000, 60);
     }
 
     // Patient 10s wait for initial cards (or date picker header on day 1 of a brand-new month with 0 orders yet!)
@@ -1177,10 +1224,11 @@
     if (verifyInFlight) return;
     verifyInFlight = true;
     lastVerifyActivityMs = Date.now();
-    // Preempt any running low-priority unconfirmed reminder sweep IMMEDIATELY!
-    if (unconfirmedSweepInFlight) {
+    // Preempt any running low-priority background sweep / official-review follow-up IMMEDIATELY!
+    if (unconfirmedSweepInFlight || officialReviewInFlight) {
       unconfirmedSweepAbort = true;
-      await waitForCondition(() => !unconfirmedSweepInFlight, 1500, 20);
+      officialReviewAbort = true;
+      await waitForCondition(() => !unconfirmedSweepInFlight && !officialReviewInFlight, 2500, 20);
     }
     collapsed = false;
     render();
@@ -1291,18 +1339,347 @@
     return !shouldAbort();
   }
 
+  // ==================== AUTO FOLLOW-UP FOR "Chờ đánh giá chính thức" ====================
+
+  function findFollowUpPrimaryButton() {
+    const candidates = Array.from(
+      document.querySelectorAll(
+        "footer a.common-button.primary, .buttons-container a.common-button.primary, footer button.common-button.primary"
+      )
+    );
+    return (
+      candidates.find((el) => {
+        const t = normalizeStatusText(el.textContent || "");
+        return (
+          t.includes("tu minh theo doi") ||
+          t.includes("follow up by myself") ||
+          t.includes("follow myself")
+        );
+      }) || null
+    );
+  }
+
+  function isDetailPageStillOfficialReview() {
+    const headerStatus = document.querySelector("header.order-list-detail-header-status")?.textContent || "";
+    const detailStatus = document.querySelector("article.order-info .detail.orange")?.textContent || "";
+    return (
+      isPortalStatusOfficialReviewText(headerStatus) ||
+      isPortalStatusOfficialReviewText(detailStatus)
+    );
+  }
+
+  function findFollowUpConfirmButton() {
+    const dialog = document.querySelector(".withdraw-follow-confirm");
+    if (!dialog) return null;
+    try {
+      const cs = window.getComputedStyle(dialog);
+      if (cs.display === "none" || cs.visibility === "hidden") return null;
+    } catch {
+      return null;
+    }
+    const btn =
+      dialog.querySelector(".btns .btn.confirm") ||
+      Array.from(dialog.querySelectorAll(".btn")).find((el) => {
+        const t = normalizeStatusText(el.textContent || "").trim();
+        return t === "xac nhan" || t === "confirm";
+      });
+    if (!btn) return null;
+    const textNorm = normalizeStatusText(btn.textContent || "").trim();
+    if (!textNorm.includes("xac nhan") && !textNorm.includes("confirm")) return null;
+    return btn;
+  }
+
+  async function closeFollowUpConfirmModalIfOpen() {
+    const cancelBtn = document.querySelector(".withdraw-follow-confirm .btns .btn.cancel");
+    if (!cancelBtn) return;
+    try {
+      cancelBtn.click();
+    } catch {
+      // ignore
+    }
+    await waitForCondition(() => !document.querySelector(".withdraw-follow-confirm"), 1500, 50);
+  }
+
+  async function returnToWithdrawOrderList(shouldYield = () => false) {
+    await closeFollowUpConfirmModalIfOpen();
+    if (isOnWithdrawOrderDetailRoute()) {
+      const backBtn = document.querySelector(".nav-bar .icon-back");
+      if (backBtn) {
+        try {
+          backBtn.click();
+        } catch {
+          location.hash = "#/withdrawOrderList";
+        }
+      } else {
+        location.hash = "#/withdrawOrderList";
+      }
+      const backOk = await waitForCondition(() => isOnWithdrawOrderListRoute(), 1500, 60);
+      if (!backOk && !isOnWithdrawOrderListRoute()) {
+        location.hash = "#/withdrawOrderList";
+        await waitForCondition(() => isOnWithdrawOrderListRoute(), 4000, 60);
+      }
+    }
+    if (isOnWithdrawOrderListRoute() && !shouldYield()) {
+      await waitForCondition(
+        () =>
+          shouldYield() ||
+          parseWithdrawCards().length > 0 ||
+          document.querySelectorAll("header.select-date .date-picker span.date").length >= 2,
+        4500,
+        80
+      );
+    }
+  }
+
+  /**
+   * Claims ONE "Chờ đánh giá chính thức" order via the exact verified flow:
+   *   1. Click card's "Chờ đánh giá chính thức" link -> #/withdrawOrderListDetail/agent/<id>
+   *   2. Verify detail status is STILL "Chờ đánh giá chính thức" + button text === "Từ mình theo dõi"
+   *   3. Click "Từ mình theo dõi" -> wait for .withdraw-follow-confirm modal
+   *   4. Verify modal button text === "Xác nhận" -> click "Xác nhận" -> wait for modal close
+   *   5. Always return cleanly to #/withdrawOrderList!
+   * Strictly yields to any incoming withdrawal bill at every step before clicking "Xác nhận".
+   */
+  async function performOfficialReviewFollowUpOnCard(card, shouldYield) {
+    if (!card || !card.portalOrderKey || shouldYield() || !isOnWithdrawOrderListRoute()) {
+      return { status: "aborted" };
+    }
+    if (isLocallyFollowUpCoolingDown(card.portalOrderKey)) {
+      return { status: "skipped_locked" };
+    }
+
+    const lockRes = await sendBg({
+      type: "ACQUIRE_BIGO_FOLLOWUP_LOCK",
+      portalOrderKey: card.portalOrderKey,
+    });
+    if (!lockRes?.ok || !lockRes.allowed) {
+      locallyAttemptedFollowUpKeys.set(card.portalOrderKey, Date.now());
+      return { status: "skipped_locked" };
+    }
+
+    let confirmClicked = false;
+    let abortedBeforeConfirm = false;
+
+    try {
+      if (shouldYield() || !isOnWithdrawOrderListRoute()) {
+        abortedBeforeConfirm = true;
+        return { status: "aborted" };
+      }
+
+      const actionLink = card.cardEl?.querySelector(".footer-box a.action-btn") || card.cardEl;
+      if (!actionLink) {
+        locallyAttemptedFollowUpKeys.set(card.portalOrderKey, Date.now());
+        return { status: "failed" };
+      }
+      if (
+        actionLink.matches?.("a.action-btn") &&
+        !isPortalStatusOfficialReviewText(actionLink.textContent || "")
+      ) {
+        locallyAttemptedFollowUpKeys.set(card.portalOrderKey, Date.now());
+        return { status: "already_changed" };
+      }
+
+      setStatus(
+        `⚡ Đơn ${card.bigoId} ($${card.usdAmount}) đang Chờ đánh giá chính thức — đang bấm "Từ mình theo dõi"...`,
+        "warn"
+      );
+      actionLink.click();
+
+      // Wait for detail route + "Từ mình theo dõi" primary button
+      await waitForCondition(
+        () =>
+          shouldYield() ||
+          (isOnWithdrawOrderDetailRoute() && Boolean(findFollowUpPrimaryButton())),
+        6000,
+        60
+      );
+      if (shouldYield()) {
+        abortedBeforeConfirm = true;
+        return { status: "aborted" };
+      }
+      if (!isOnWithdrawOrderDetailRoute()) {
+        locallyAttemptedFollowUpKeys.set(card.portalOrderKey, Date.now());
+        void callApi("/api/bigo/auto-followup/log", "POST", {
+          bigoId: card.bigoId,
+          usdAmount: card.usdAmount,
+          beansAmount: card.beansAmount,
+          orderTime: card.orderTime,
+          portalOrderKey: card.portalOrderKey,
+          portalNickname: card.nickname,
+          succeeded: false,
+          detail: "Không mở được trang chi tiết đơn",
+        });
+        return { status: "failed" };
+      }
+
+      // Let Vue status header settle briefly
+      if (!(await sleepInterruptible(160, shouldYield))) {
+        abortedBeforeConfirm = true;
+        return { status: "aborted" };
+      }
+
+      // Safety check: ONLY proceed if detail page STILL shows "Chờ đánh giá chính thức"
+      if (!isDetailPageStillOfficialReview()) {
+        locallyAttemptedFollowUpKeys.set(card.portalOrderKey, Date.now());
+        return { status: "already_changed" };
+      }
+
+      const followBtn = findFollowUpPrimaryButton();
+      if (!followBtn) {
+        locallyAttemptedFollowUpKeys.set(card.portalOrderKey, Date.now());
+        void callApi("/api/bigo/auto-followup/log", "POST", {
+          bigoId: card.bigoId,
+          usdAmount: card.usdAmount,
+          beansAmount: card.beansAmount,
+          orderTime: card.orderTime,
+          portalOrderKey: card.portalOrderKey,
+          portalNickname: card.nickname,
+          succeeded: false,
+          detail: 'Không thấy nút "Từ mình theo dõi" trên trang chi tiết',
+        });
+        return { status: "failed" };
+      }
+
+      followBtn.click();
+
+      // Wait for .withdraw-follow-confirm confirmation dialog
+      await waitForCondition(
+        () => shouldYield() || Boolean(findFollowUpConfirmButton()),
+        5000,
+        60
+      );
+      if (shouldYield()) {
+        abortedBeforeConfirm = true;
+        return { status: "aborted" };
+      }
+
+      const confirmBtn = findFollowUpConfirmButton();
+      if (!confirmBtn) {
+        locallyAttemptedFollowUpKeys.set(card.portalOrderKey, Date.now());
+        void callApi("/api/bigo/auto-followup/log", "POST", {
+          bigoId: card.bigoId,
+          usdAmount: card.usdAmount,
+          beansAmount: card.beansAmount,
+          orderTime: card.orderTime,
+          portalOrderKey: card.portalOrderKey,
+          portalNickname: card.nickname,
+          succeeded: false,
+          detail: 'Không thấy hộp thoại "Xác nhận" sau khi bấm Từ mình theo dõi',
+        });
+        return { status: "failed" };
+      }
+
+      if (!(await sleepInterruptible(120, shouldYield))) {
+        abortedBeforeConfirm = true;
+        return { status: "aborted" };
+      }
+
+      confirmBtn.click();
+      confirmClicked = true;
+      locallyAttemptedFollowUpKeys.set(card.portalOrderKey, Date.now());
+
+      // Wait cleanly for confirmation modal to close (API request sent!)
+      await waitForCondition(
+        () => !document.querySelector(".withdraw-follow-confirm") || shouldYield(),
+        5000,
+        70
+      );
+      await sleepInterruptible(320, shouldYield);
+
+      setStatus(
+        `✅ Đã tự bấm "Từ mình theo dõi → Xác nhận" cho ${card.bigoId} ($${card.usdAmount})!`,
+        "ok"
+      );
+      void callApi("/api/bigo/auto-followup/log", "POST", {
+        bigoId: card.bigoId,
+        usdAmount: card.usdAmount,
+        beansAmount: card.beansAmount,
+        orderTime: card.orderTime,
+        portalOrderKey: card.portalOrderKey,
+        portalNickname: card.nickname,
+        succeeded: true,
+      });
+      return { status: "confirmed" };
+    } catch (err) {
+      locallyAttemptedFollowUpKeys.set(card.portalOrderKey, Date.now());
+      void callApi("/api/bigo/auto-followup/log", "POST", {
+        bigoId: card.bigoId,
+        usdAmount: card.usdAmount,
+        beansAmount: card.beansAmount,
+        orderTime: card.orderTime,
+        portalOrderKey: card.portalOrderKey,
+        portalNickname: card.nickname,
+        succeeded: false,
+        detail: String(err?.message || err).slice(0, 200),
+      });
+      return { status: "failed" };
+    } finally {
+      if (abortedBeforeConfirm && !confirmClicked) {
+        locallyAttemptedFollowUpKeys.delete(card.portalOrderKey);
+        void sendBg({
+          type: "RELEASE_BIGO_FOLLOWUP_LOCK",
+          portalOrderKey: card.portalOrderKey,
+        });
+      }
+      await returnToWithdrawOrderList(shouldYield).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Fast idle pass for any currently visible "Chờ đánh giá chính thức" cards on #/withdrawOrderList.
+   * Re-queries DOM fresh after each order so Vue re-renders never cause stale element errors.
+   */
+  async function runOfficialReviewFollowUpPass({ maxPerPass = 5 } = {}) {
+    if (officialReviewInFlight || unconfirmedSweepInFlight || verifyInFlight || orderQueue.length > 0) {
+      return;
+    }
+    if (location.hash.toLowerCase().includes("#/login") || !isOnWithdrawOrderListRoute()) return;
+
+    officialReviewInFlight = true;
+    officialReviewAbort = false;
+    const shouldYield = () => officialReviewAbort || orderQueue.length > 0 || verifyInFlight;
+
+    try {
+      for (let i = 0; i < maxPerPass; i++) {
+        if (shouldYield() || !isOnWithdrawOrderListRoute()) break;
+        const cards = parseWithdrawCards();
+        const nextCard = cards.find(
+          (c) =>
+            isPortalStatusOfficialReviewText(c.portalStatus) &&
+            !isLocallyFollowUpCoolingDown(c.portalOrderKey)
+        );
+        if (!nextCard) break;
+
+        const res = await performOfficialReviewFollowUpOnCard(nextCard, shouldYield);
+        if (res.status === "aborted" || shouldYield()) break;
+        if (res.status === "confirmed") {
+          if (!(await sleepInterruptible(350, shouldYield))) break;
+        }
+      }
+    } finally {
+      if (!isOnWithdrawOrderListRoute()) {
+        await closeFollowUpConfirmModalIfOpen().catch(() => undefined);
+        location.hash = "#/withdrawOrderList";
+      }
+      officialReviewInFlight = false;
+    }
+  }
+
   async function runUnconfirmedBackgroundSweep({
     forced = false,
     skipReload = false,
     includePrevMonth = false,
+    autoFollowUpEnabled = true,
   } = {}) {
-    if (unconfirmedSweepInFlight || verifyInFlight || orderQueue.length > 0) return;
+    if (unconfirmedSweepInFlight || officialReviewInFlight || verifyInFlight || orderQueue.length > 0) {
+      return;
+    }
     if (location.hash.toLowerCase().includes("#/login")) return;
-    if (!location.hash.includes("withdrawOrderList")) return;
+    if (!isOnWithdrawOrderListRoute()) return;
     if (!forced && Date.now() - lastVerifyActivityMs < IDLE_AFTER_BILL_MS) return;
 
     // Smart idle F5: if bigo.tv hasn't been refreshed for >= 3 min, perform ONE clean reload first
-    // so statuses ("Hóa đơn chưa được xác nhận" / "Đơn hàng đã hoàn tất") are 100% live from Bigo's server
+    // so statuses ("Hóa đơn chưa được xác nhận" / "Đơn hàng đã hoàn tất" / "Chờ đánh giá chính thức") are 100% live
     // AND Chrome tab RAM stays lean 24/7. If a withdrawal bill arrives mid-reload, pollOnce() handles it FIRST!
     if (!skipReload && Date.now() - pageLoadedAtMs >= STALE_BEFORE_UNCONF_SWEEP_MS) {
       const tok = await sendBg({ type: "MARK_BIGO_UNCONF_RELOAD", forced });
@@ -1318,7 +1695,13 @@
     const curMonth = getCurrentCalendarMonth();
 
     let tempPrevTabId = null;
-    const scanVisibleMonthAndDispatch = async ({ maxScrollSteps, maxCards, cutoffMs }) => {
+    const scanVisibleMonthAndDispatch = async ({
+      targetYear,
+      targetMonth,
+      maxScrollSteps,
+      maxCards,
+      cutoffMs,
+    }) => {
       let cards = parseWithdrawCards();
       if (cards.length === 0) return { scanned: 0 };
 
@@ -1352,6 +1735,7 @@
 
       const unconfirmed = [];
       const completedKeys = [];
+      const officialReviewKeys = [];
       for (const c of cards) {
         if (isPortalStatusUnconfirmedText(c.portalStatus)) {
           unconfirmed.push({
@@ -1365,6 +1749,12 @@
           });
         } else if (isPortalStatusCompletedText(c.portalStatus)) {
           completedKeys.push(c.portalOrderKey);
+        } else if (
+          autoFollowUpEnabled &&
+          isPortalStatusOfficialReviewText(c.portalStatus) &&
+          !isLocallyFollowUpCoolingDown(c.portalOrderKey)
+        ) {
+          officialReviewKeys.push(c.portalOrderKey);
         }
       }
 
@@ -1380,72 +1770,112 @@
       if (!syncRes.ok || shouldYield()) return { scanned: cards.length, aborted: shouldYield() };
 
       const dueKeys = Array.isArray(syncRes.data?.dueKeys) ? syncRes.data.dueKeys : [];
-      if (dueKeys.length === 0) return { scanned: cards.length, dueCount: 0 };
+      let capturedCount = 0;
 
-      // Phase 2: Targeted card screenshot capture ONLY for orders actually due for reminder!
-      const liveCards = parseWithdrawCards();
-      const byKey = new Map(liveCards.map((c) => [c.portalOrderKey, c]));
-      const targets = dueKeys
-        .map((k) => byKey.get(k))
-        .filter(Boolean)
-        .slice(0, 12);
+      if (dueKeys.length > 0 && !shouldYield()) {
+        // Phase 2: Targeted card screenshot capture ONLY for orders actually due for reminder!
+        const liveCards = parseWithdrawCards();
+        const byKey = new Map(liveCards.map((c) => [c.portalOrderKey, c]));
+        const targets = dueKeys
+          .map((k) => byKey.get(k))
+          .filter(Boolean)
+          .slice(0, 12);
 
-      if (targets.length === 0 || shouldYield()) return { scanned: cards.length, dueCount: 0 };
-
-      // Briefly foreground bigo.tv tab ONCE for capture batch (restored in outer finally!)
-      if (document.hidden && tempPrevTabId === null) {
-        const actRes = await sendBg({ type: "ACTIVATE_BIGO_TAB_TEMP" });
-        if (actRes?.ok && actRes.activated && actRes.previousTabId) {
-          tempPrevTabId = actRes.previousTabId;
-          if (!(await sleepInterruptible(200, shouldYield))) {
-            return { scanned: cards.length, aborted: true };
+        if (targets.length > 0 && !shouldYield()) {
+          // Briefly foreground bigo.tv tab ONCE for capture batch (restored in outer finally!)
+          if (document.hidden && tempPrevTabId === null) {
+            const actRes = await sendBg({ type: "ACTIVATE_BIGO_TAB_TEMP" });
+            if (actRes?.ok && actRes.activated && actRes.previousTabId) {
+              tempPrevTabId = actRes.previousTabId;
+              if (!(await sleepInterruptible(200, shouldYield))) {
+                return { scanned: cards.length, aborted: true };
+              }
+            }
           }
-        }
-      }
 
-      const captures = [];
-      host.style.display = "none";
-      try {
-        for (const target of targets) {
-          if (shouldYield()) break;
+          const captures = [];
+          host.style.display = "none";
           try {
-            target.cardEl.scrollIntoView({ behavior: "instant", block: "center" });
-          } catch {
-            target.cardEl.scrollIntoView(true);
+            for (const target of targets) {
+              if (shouldYield()) break;
+              try {
+                target.cardEl.scrollIntoView({ behavior: "instant", block: "center" });
+              } catch {
+                target.cardEl.scrollIntoView(true);
+              }
+              if (!(await sleepInterruptible(140, shouldYield))) break;
+
+              const rect = target.cardEl.getBoundingClientRect();
+              const dpr = window.devicePixelRatio || 1;
+              const capRes = await sendBg({ type: "CAPTURE_VISIBLE_BIGO_TAB" });
+              if (shouldYield()) break;
+
+              captures.push({
+                portalOrderKey: target.portalOrderKey,
+                screenshotBase64: capRes?.ok && capRes.dataUrl ? capRes.dataUrl : null,
+                cropRect: {
+                  x: Math.round(rect.left),
+                  y: Math.round(rect.top),
+                  width: Math.round(rect.width),
+                  height: Math.round(rect.height),
+                  dpr,
+                },
+              });
+            }
+          } finally {
+            host.style.display = "";
           }
-          if (!(await sleepInterruptible(140, shouldYield))) break;
 
-          const rect = target.cardEl.getBoundingClientRect();
-          const dpr = window.devicePixelRatio || 1;
-          const capRes = await sendBg({ type: "CAPTURE_VISIBLE_BIGO_TAB" });
+          capturedCount = captures.length;
+          if (captures.length > 0 && !shouldYield()) {
+            const dispRes = await callApi("/api/bigo/unconfirmed/dispatch", "POST", { captures });
+            if (dispRes.ok && dispRes.data?.queuedGroupsCount > 0) {
+              setStatus(
+                `🔔 Đã cắt ảnh nhắc ${dispRes.data.queuedOrdersCount} đơn chưa xác nhận (${dispRes.data.queuedGroupsCount} nhóm Zalo)!`,
+                "ok"
+              );
+            }
+          }
+        }
+      }
+
+      // Phase 3: Also auto-claim any "Chờ đánh giá chính thức" cards discovered in this month (including scrolled / previous month!)
+      if (autoFollowUpEnabled && officialReviewKeys.length > 0 && !shouldYield()) {
+        for (const targetKey of officialReviewKeys.slice(0, 3)) {
           if (shouldYield()) break;
-
-          captures.push({
-            portalOrderKey: target.portalOrderKey,
-            screenshotBase64: capRes?.ok && capRes.dataUrl ? capRes.dataUrl : null,
-            cropRect: {
-              x: Math.round(rect.left),
-              y: Math.round(rect.top),
-              width: Math.round(rect.width),
-              height: Math.round(rect.height),
-              dpr,
-            },
-          });
-        }
-      } finally {
-        host.style.display = "";
-      }
-
-      if (captures.length > 0 && !shouldYield()) {
-        const dispRes = await callApi("/api/bigo/unconfirmed/dispatch", "POST", { captures });
-        if (dispRes.ok && dispRes.data?.queuedGroupsCount > 0) {
-          setStatus(
-            `🔔 Đã cắt ảnh nhắc ${dispRes.data.queuedOrdersCount} đơn chưa xác nhận (${dispRes.data.queuedGroupsCount} nhóm Zalo)!`,
-            "ok"
+          if (!isPortalOnMonth(targetYear, targetMonth)) {
+            const okM = await switchPortalToMonth(targetYear, targetMonth, shouldYield);
+            if (!okM || shouldYield()) break;
+          }
+          // Locate fresh DOM card (scroll up to maxScrollSteps if card is below fold after returning from detail page)
+          let freshCard = parseWithdrawCards().find(
+            (c) =>
+              c.portalOrderKey === targetKey &&
+              isPortalStatusOfficialReviewText(c.portalStatus)
           );
+          for (let s = 0; !freshCard && s < maxScrollSteps && !shouldYield(); s++) {
+            const prevLen = parseWithdrawCards().length;
+            await triggerWindowScrollBottom();
+            await waitForCondition(
+              () => shouldYield() || parseWithdrawCards().length > prevLen,
+              2200,
+              60
+            );
+            const curList = parseWithdrawCards();
+            freshCard = curList.find(
+              (c) =>
+                c.portalOrderKey === targetKey &&
+                isPortalStatusOfficialReviewText(c.portalStatus)
+            );
+            if (curList.length === prevLen) break;
+          }
+          if (!freshCard || shouldYield()) continue;
+          const res = await performOfficialReviewFollowUpOnCard(freshCard, shouldYield);
+          if (res.status === "aborted" || shouldYield()) break;
         }
       }
-      return { scanned: cards.length, dueCount: captures.length };
+
+      return { scanned: cards.length, dueCount: capturedCount };
     };
 
     try {
@@ -1469,6 +1899,8 @@
         if (!okCur || shouldYield()) return;
       }
       const curRes = await scanVisibleMonthAndDispatch({
+        targetYear: curMonth.year,
+        targetMonth: curMonth.month,
         maxScrollSteps: 5,
         maxCards: 60,
         cutoffMs: fourteenDaysAgoMs,
@@ -1482,6 +1914,8 @@
         const switchedPrev = await switchPortalToMonth(prevMonth.year, prevMonth.month, shouldYield);
         if (switchedPrev && !shouldYield()) {
           await scanVisibleMonthAndDispatch({
+            targetYear: prevMonth.year,
+            targetMonth: prevMonth.month,
             maxScrollSteps: 4,
             maxCards: 40,
             cutoffMs: fourteenDaysAgoMs,
@@ -1496,7 +1930,11 @@
       // Never disturb withdrawal verification on any background sweep error!
     } finally {
       host.style.display = "";
-      if (!shouldYield() && !isPortalOnMonth(curMonth.year, curMonth.month)) {
+      if (!isOnWithdrawOrderListRoute()) {
+        await closeFollowUpConfirmModalIfOpen().catch(() => undefined);
+        location.hash = "#/withdrawOrderList";
+      }
+      if (!shouldYield() && isOnWithdrawOrderListRoute() && !isPortalOnMonth(curMonth.year, curMonth.month)) {
         await switchPortalToMonth(curMonth.year, curMonth.month, () => false).catch(() => undefined);
       }
       if (tempPrevTabId !== null) {
@@ -1512,9 +1950,12 @@
   function enqueueOrder(order) {
     if (!order || !order.id) return;
     lastVerifyActivityMs = Date.now();
-    // Immediately abort any running low-priority unconfirmed sweep so withdrawal bills NEVER wait!
+    // Immediately abort any running low-priority background tasks so withdrawal bills NEVER wait!
     if (unconfirmedSweepInFlight) {
       unconfirmedSweepAbort = true;
+    }
+    if (officialReviewInFlight) {
+      officialReviewAbort = true;
     }
     const prevAddedAt = handledOrderIds.get(order.id);
     if (prevAddedAt) {
@@ -1565,15 +2006,49 @@
       if (o.status === "verifying") enqueueOrder(o);
     }
 
-    // Secondary low-priority task: ONLY when ZERO withdrawal bills are verifying/queued!
-    if (list.length === 0 && !verifyInFlight && orderQueue.length === 0 && !unconfirmedSweepInFlight) {
+    // Secondary low-priority tasks: ONLY when ZERO withdrawal bills are verifying/queued!
+    if (
+      list.length === 0 &&
+      !verifyInFlight &&
+      orderQueue.length === 0 &&
+      !unconfirmedSweepInFlight &&
+      !officialReviewInFlight
+    ) {
       const hint = res.data?.unconfirmedScanHint;
+      const autoFollowUpEnabled = hint?.autoFollowUpOfficialReview !== false;
       const includePrevMonth = Boolean(hint?.hasPrevMonthPending || new Date().getDate() <= 7);
+
       const postReload = await sendBg({ type: "CONSUME_BIGO_UNCONF_RELOAD" });
       if (postReload?.ok && postReload.pending) {
-        void runUnconfirmedBackgroundSweep({ forced: true, skipReload: true, includePrevMonth });
+        void runUnconfirmedBackgroundSweep({
+          forced: true,
+          skipReload: true,
+          includePrevMonth,
+          autoFollowUpEnabled,
+        });
         return;
       }
+
+      // Priority 2 (Fast Idle): Claim any visible "Chờ đánh giá chính thức" order immediately via
+      // "Từ mình theo dõi" -> "Xác nhận" (zero reload cost, yields in <50ms if a withdrawal bill arrives!)
+      if (
+        autoFollowUpEnabled &&
+        isOnWithdrawOrderListRoute() &&
+        !location.hash.toLowerCase().includes("#/login") &&
+        Date.now() - lastVerifyActivityMs >= IDLE_BEFORE_FOLLOWUP_MS
+      ) {
+        const visibleOfficialCards = parseWithdrawCards().filter(
+          (c) =>
+            isPortalStatusOfficialReviewText(c.portalStatus) &&
+            !isLocallyFollowUpCoolingDown(c.portalOrderKey)
+        );
+        if (visibleOfficialCards.length > 0) {
+          void runOfficialReviewFollowUpPass({ maxPerPass: 5 });
+          return;
+        }
+      }
+
+      // Priority 3: Periodic 15-min (or forced manual) unconfirmed reminder & cross-month sweep
       const forceNow = Boolean(hint?.hasForceRequests || hint?.manualScanRequested);
       const periodicDue = Boolean(
         hint?.reminderEnabled &&
@@ -1581,7 +2056,29 @@
           Date.now() - lastVerifyActivityMs >= IDLE_AFTER_BILL_MS
       );
       if (forceNow || periodicDue) {
-        void runUnconfirmedBackgroundSweep({ forced: forceNow, skipReload: false, includePrevMonth });
+        void runUnconfirmedBackgroundSweep({
+          forced: forceNow,
+          skipReload: false,
+          includePrevMonth,
+          autoFollowUpEnabled,
+        });
+        return;
+      }
+
+      // Gentle idle refresh (~2.5 min) so brand-new "Chờ đánh giá chính thức" orders submitted by idols
+      // are discovered & claimed automatically even when no Zalo withdrawal bills triggered a reload!
+      if (
+        autoFollowUpEnabled &&
+        isOnWithdrawOrderListRoute() &&
+        !location.hash.toLowerCase().includes("#/login") &&
+        Date.now() - lastVerifyActivityMs >= IDLE_BEFORE_FOLLOWUP_RELOAD_MS &&
+        Date.now() - pageLoadedAtMs >= STALE_BEFORE_FOLLOWUP_RELOAD_MS
+      ) {
+        const tok = await sendBg({ type: "MARK_BIGO_FOLLOWUP_RELOAD" });
+        if (tok?.ok && tok.allowed && !verifyInFlight && orderQueue.length === 0) {
+          window.location.reload();
+          return;
+        }
       }
     }
   }

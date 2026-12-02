@@ -1131,6 +1131,7 @@ export function createApiRouter(deps: {
     try {
       const schema = z.object({
         enabled: z.boolean().optional(),
+        autoFollowUpOfficialReview: z.boolean().optional(),
         firstDelayMinutes: z.number().min(10).max(1440).optional(),
         repeatIntervalMinutes: z.number().min(30).max(4320).optional(),
         maxReminders: z.number().min(1).max(10).optional(),
@@ -1145,7 +1146,7 @@ export function createApiRouter(deps: {
       ledger.addLog(
         "info",
         "bigo.unconfirmed_config_updated",
-        `Cập nhật cấu hình nhắc đơn Bigo chưa xác nhận (${updated.enabled ? "BẬT" : "TẮT"}, lần 1 sau ${updated.firstDelayMinutes}p, lặp ${updated.repeatIntervalMinutes}p, tối đa ${updated.maxReminders} lần).`
+        `Cập nhật cấu hình tự động Bigo (Nhắc xác nhận: ${updated.enabled ? "BẬT" : "TẮT"}, Tự theo dõi Chờ đánh giá: ${updated.autoFollowUpOfficialReview ? "BẬT" : "TẮT"}, lần 1 sau ${updated.firstDelayMinutes}p, lặp ${updated.repeatIntervalMinutes}p, tối đa ${updated.maxReminders} lần).`
       );
       res.json({ config: updated });
     } catch (err) {
@@ -1400,6 +1401,26 @@ export function createApiRouter(deps: {
       orders: bigo.listOrders({ status: ["verifying"], limit: 50, orderAsc: true }),
       unconfirmedScanHint: bigo.getUnconfirmedScanHint(),
     });
+  });
+
+  router.post("/bigo/auto-followup/log", requireBridgeToken, (req, res) => {
+    try {
+      const schema = z.object({
+        bigoId: z.string().min(1),
+        usdAmount: z.number().nonnegative(),
+        beansAmount: z.number().nullable().optional(),
+        orderTime: z.string().nullable().optional(),
+        portalOrderKey: z.string().nullable().optional(),
+        portalNickname: z.string().nullable().optional(),
+        succeeded: z.boolean(),
+        detail: z.string().max(300).nullable().optional(),
+      });
+      const body = schema.parse(req.body);
+      bigo.recordAutoFollowUpResult(body);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: errorMessage(err) });
+    }
   });
 
   router.post("/bigo/unconfirmed/sync", requireBridgeToken, (req, res) => {

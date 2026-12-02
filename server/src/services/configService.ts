@@ -30,6 +30,7 @@ const KEY_VIETQR_DEFAULT_NOTE = "vietqr_default_note";
 
 export const DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG: BigoUnconfirmedReminderConfig = {
   enabled: true,
+  autoFollowUpOfficialReview: true,
   firstDelayMinutes: 120,
   repeatIntervalMinutes: 360,
   maxReminders: 3,
@@ -317,6 +318,10 @@ export class ConfigService {
       const qEndM = Number(p.quietEndMinute);
       return {
         enabled: typeof p.enabled === "boolean" ? p.enabled : DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG.enabled,
+        autoFollowUpOfficialReview:
+          typeof p.autoFollowUpOfficialReview === "boolean"
+            ? p.autoFollowUpOfficialReview
+            : DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG.autoFollowUpOfficialReview,
         firstDelayMinutes:
           Number.isFinite(firstDelay) && firstDelay >= 10 && firstDelay <= 1440
             ? Math.round(firstDelay)
@@ -360,6 +365,10 @@ export class ConfigService {
     const cur = this.getBigoUnconfirmedReminderConfig();
     const next: BigoUnconfirmedReminderConfig = {
       enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : cur.enabled,
+      autoFollowUpOfficialReview:
+        patch.autoFollowUpOfficialReview !== undefined
+          ? Boolean(patch.autoFollowUpOfficialReview)
+          : cur.autoFollowUpOfficialReview,
       firstDelayMinutes:
         patch.firstDelayMinutes !== undefined && Number.isFinite(patch.firstDelayMinutes)
           ? Math.min(1440, Math.max(10, Math.round(patch.firstDelayMinutes)))

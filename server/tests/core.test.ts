@@ -5768,3 +5768,87 @@ test("Bigo unconfirmed order auto-reminder: card crop + blank-frame fallback + m
     fs.rmSync(tempUploads, { recursive: true, force: true });
   }
 });
+
+test("Bigo official-review auto-follow-up config, Owner toggle, and audit logging", async () => {
+  const db = new AppDatabase(":memory:");
+  const tempUploads = fs.mkdtempSync(path.join(os.tmpdir(), "zalokc-followup-"));
+  try {
+    const ledger = new LedgerService(db);
+    const config = new ConfigService(db);
+    const bigo = new BigoService(db, ledger, config);
+    const ai = new GeminiBillParser(config);
+    const processor = new MessageProcessor(ledger, config, ai, tempUploads, null, bigo);
+
+    ledger.upsertAdmin({ zaloUserId: "u-tung", displayName: "Nguyễn Duy Tùng", role: "owner" });
+    const group = ledger.upsertGroup({
+      zaloGroupId: "z-followup-test",
+      name: "CTV FollowUp Test",
+      isActive: true,
+      kcRate: 465,
+    });
+
+    // Default ON
+    assert.equal(config.getBigoUnconfirmedReminderConfig().autoFollowUpOfficialReview, true);
+    assert.equal(bigo.getUnconfirmedScanHint().autoFollowUpOfficialReview, true);
+    assert.equal(bigo.getUnconfirmedScanHint().lastAutoFollowUpAt, null);
+
+    // Audit logging (success + failure)
+    bigo.recordAutoFollowUpResult({
+      bigoId: "Ws7979",
+      usdAmount: 139,
+      beansAmount: 29190,
+      orderTime: "2026-12-02 19:57:04",
+      portalOrderKey: "ws7979|139.00|2026-12-02 19:57:04",
+      portalNickname: "Ws7979",
+      succeeded: true,
+    });
+    assert.ok(bigo.getUnconfirmedScanHint().lastAutoFollowUpAt);
+
+    bigo.recordAutoFollowUpResult({
+      bigoId: "TestErr1",
+      usdAmount: 50,
+      succeeded: false,
+      detail: "Không thấy hộp thoại Xác nhận",
+    });
+
+    const logs = ledger.listLogs(10);
+    assert.ok(logs.some((l) => l.event === "bigo.auto_followup_done" && l.message.includes("Ws7979")));
+    assert.ok(
+      logs.some((l) => l.event === "bigo.auto_followup_failed" && l.message.includes("TestErr1"))
+    );
+
+    // Non-owner CANNOT toggle auto-follow-up
+    const denied = await processor.handleTextMessage({
+      group,
+      senderZaloId: "u-guest",
+      senderName: "Khách",
+      text: "@Bot tắt tự theo dõi",
+    });
+    assert.equal(denied.unauthorized, true);
+    assert.equal(config.getBigoUnconfirmedReminderConfig().autoFollowUpOfficialReview, true);
+
+    // Owner CAN toggle OFF and back ON cleanly
+    const offRes = await processor.handleTextMessage({
+      group,
+      senderZaloId: "u-tung",
+      senderName: "Nguyễn Duy Tùng",
+      text: "@Bot tắt tự theo dõi",
+    });
+    assert.ok(offRes.replyText?.includes("TẮT"));
+    assert.equal(config.getBigoUnconfirmedReminderConfig().autoFollowUpOfficialReview, false);
+    assert.equal(bigo.getUnconfirmedScanHint().autoFollowUpOfficialReview, false);
+
+    const onRes = await processor.handleTextMessage({
+      group,
+      senderZaloId: "u-tung",
+      senderName: "Nguyễn Duy Tùng",
+      text: "@Bot bật tự theo dõi",
+    });
+    assert.ok(onRes.replyText?.includes("BẬT"));
+    assert.equal(config.getBigoUnconfirmedReminderConfig().autoFollowUpOfficialReview, true);
+    assert.equal(bigo.getUnconfirmedScanHint().autoFollowUpOfficialReview, true);
+  } finally {
+    db.close();
+    fs.rmSync(tempUploads, { recursive: true, force: true });
+  }
+});

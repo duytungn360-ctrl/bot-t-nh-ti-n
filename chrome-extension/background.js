@@ -198,6 +198,8 @@ const dispatchedBalanceReqIds = new Set();
 const bigoReloadCounts = new Map(); // orderId -> count
 const bigoPendingUnconfReload = new Map(); // tabId -> { expiresAtMs, forced }
 const lastBigoUnconfReloadAtMs = new Map(); // tabId -> timestampMs (strict anti-loop cooldown)
+const bigoFollowUpLocks = new Map(); // portalOrderKey -> attemptedAtMs (60-min anti-loop lock across F5 reloads!)
+const lastBigoFollowUpReloadAtMs = new Map(); // tabId -> timestampMs (2.5-min anti-loop cooldown)
 let lastBigoLoginAttemptMs = 0;
 const bcmsTabLastPath = new Map(); // tabId -> clean last non-/login path (e.g. "/fund/history", "/fund/request-pending")
 let bcmsLoginInFlightTabId = null;
@@ -879,6 +881,52 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     } else {
       sendResponse({ ok: true, pending: false, forced: false });
     }
+    return false;
+  }
+
+  if (message.type === "ACQUIRE_BIGO_FOLLOWUP_LOCK") {
+    const key = String(message.portalOrderKey || "").trim();
+    const now = Date.now();
+    const cooldownMs = 60 * 60_000;
+    if (!key) {
+      sendResponse({ ok: false, allowed: false });
+      return false;
+    }
+    for (const [k, ts] of bigoFollowUpLocks.entries()) {
+      if (now - ts >= cooldownMs) bigoFollowUpLocks.delete(k);
+    }
+    const prev = bigoFollowUpLocks.get(key) || 0;
+    if (now - prev < cooldownMs) {
+      sendResponse({ ok: true, allowed: false });
+      return false;
+    }
+    bigoFollowUpLocks.set(key, now);
+    sendResponse({ ok: true, allowed: true });
+    return false;
+  }
+
+  if (message.type === "RELEASE_BIGO_FOLLOWUP_LOCK") {
+    const key = String(message.portalOrderKey || "").trim();
+    if (key) bigoFollowUpLocks.delete(key);
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (message.type === "MARK_BIGO_FOLLOWUP_RELOAD") {
+    const tabId = sender?.tab?.id;
+    const now = Date.now();
+    if (!tabId) {
+      sendResponse({ ok: false, allowed: false });
+      return false;
+    }
+    const lastMs = lastBigoFollowUpReloadAtMs.get(tabId) || 0;
+    if (now - lastMs < 150_000) {
+      sendResponse({ ok: true, allowed: false });
+      return false;
+    }
+    lastBigoFollowUpReloadAtMs.set(tabId, now);
+    dispatchedBigoOrderIds.clear();
+    sendResponse({ ok: true, allowed: true });
     return false;
   }
 

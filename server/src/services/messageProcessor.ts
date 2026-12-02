@@ -782,6 +782,7 @@ export class MessageProcessor {
       cmd.type === "set_tik_mode" ||
       cmd.type === "check_bigo_unconfirmed" ||
       cmd.type === "toggle_bigo_unconfirmed_reminder" ||
+      cmd.type === "toggle_bigo_auto_followup" ||
       (cmd.type === "set_po_rate" && !isPoOpenCommand) ||
       (cmd.type === "add_po" && !isPoOpenCommand) ||
       cmd.type === "set_bean_rate" ||
@@ -1021,6 +1022,23 @@ export class MessageProcessor {
           replyText: updated.enabled
             ? `✅ Đã BẬT tự động nhắc đơn "Hóa đơn chưa được xác nhận" (lần 1 sau ${updated.firstDelayMinutes}p, lặp ${updated.repeatIntervalMinutes}p, tối đa ${updated.maxReminders} lần, khung ${String(updated.quietStartHour).padStart(2, "0")}:00–${String(updated.quietEndHour).padStart(2, "0")}:${String(updated.quietEndMinute).padStart(2, "0")}).`
             : `⏸️ Đã TẮT tự động nhắc đơn "Hóa đơn chưa được xác nhận".`,
+        };
+      }
+
+      case "toggle_bigo_auto_followup": {
+        const updated = this.config.updateBigoUnconfirmedReminderConfig({
+          autoFollowUpOfficialReview: cmd.enabled,
+        });
+        this.ledger.addLog(
+          "info",
+          "bigo.unconfirmed_config_updated",
+          `${ctx.senderName} ${updated.autoFollowUpOfficialReview ? "BẬT" : "TẮT"} tự bấm "Từ mình theo dõi → Xác nhận" cho đơn Chờ đánh giá chính thức.`,
+          ctx.group.id
+        );
+        return {
+          replyText: updated.autoFollowUpOfficialReview
+            ? `✅ Đã BẬT tự động bấm "Từ mình theo dõi → Xác nhận" cho mọi đơn "Chờ đánh giá chính thức" trên bigo.tv (chỉ chạy lúc rảnh bill rút đậu).`
+            : `⏸️ Đã TẮT tự động bấm "Từ mình theo dõi → Xác nhận" trên bigo.tv.`,
         };
       }
 

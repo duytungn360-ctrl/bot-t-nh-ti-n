@@ -96,8 +96,9 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
 
   const [actingOrderId, setActingOrderId] = useState<string | null>(null);
 
-  // Unconfirmed order auto-reminder settings & actions
+  // Unconfirmed order auto-reminder & official-review auto-follow-up settings
   const [remEnabled, setRemEnabled] = useState(true);
+  const [remAutoFollowUp, setRemAutoFollowUp] = useState(true);
   const [remFirstDelay, setRemFirstDelay] = useState("120");
   const [remRepeatInterval, setRemRepeatInterval] = useState("360");
   const [remMaxCount, setRemMaxCount] = useState("3");
@@ -144,6 +145,7 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
         if (!remDirtyRef.current && remKey !== lastSyncedRemKeyRef.current) {
           lastSyncedRemKeyRef.current = remKey;
           setRemEnabled(res.unconfirmedReminderConfig.enabled);
+          setRemAutoFollowUp(res.unconfirmedReminderConfig.autoFollowUpOfficialReview !== false);
           setRemFirstDelay(String(res.unconfirmedReminderConfig.firstDelayMinutes));
           setRemRepeatInterval(String(res.unconfirmedReminderConfig.repeatIntervalMinutes));
           setRemMaxCount(String(res.unconfirmedReminderConfig.maxReminders));
@@ -384,6 +386,7 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
     try {
       await api.updateBigoUnconfirmedConfig({
         enabled: remEnabled,
+        autoFollowUpOfficialReview: remAutoFollowUp,
         firstDelayMinutes: Math.round(firstMin),
         repeatIntervalMinutes: Math.round(repeatMin),
         maxReminders: Math.round(maxCnt),
@@ -947,24 +950,46 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
         </div>
 
         <form onSubmit={handleSaveUnconfirmedConfig} className="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-12">
-          <div className="flex items-center gap-3 lg:col-span-12">
-            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-800">
-              <input
-                type="checkbox"
-                checked={remEnabled}
-                onChange={(e) => {
-                  remDirtyRef.current = true;
-                  setRemEnabled(e.target.checked);
-                }}
-                className="h-4 w-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
-              />
-              Bật tự động nhắc vào nhóm CTV &amp; 🫘 (kèm ảnh cắt thẻ đơn)
-            </label>
-            {data?.unconfirmedScanHint?.lastSyncAt && (
-              <span className="text-[11px] text-slate-400">
-                Quét gần nhất: {formatDateTime(data.unconfirmedScanHint.lastSyncAt)}
-              </span>
-            )}
+          <div className="flex flex-col gap-2 lg:col-span-12">
+            <div className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-amber-950">
+                <input
+                  type="checkbox"
+                  checked={remAutoFollowUp}
+                  onChange={(e) => {
+                    remDirtyRef.current = true;
+                    setRemAutoFollowUp(e.target.checked);
+                  }}
+                  className="h-4 w-4 rounded border-amber-300 text-amber-600 focus:ring-amber-500"
+                />
+                Tự bấm &ldquo;Từ mình theo dõi → Xác nhận&rdquo; với mọi đơn &ldquo;Chờ đánh giá chính thức&rdquo; trên bigo.tv
+              </label>
+              {data?.unconfirmedScanHint?.lastAutoFollowUpAt && (
+                <span className="text-[11px] text-amber-700">
+                  Bấm gần nhất: {formatDateTime(data.unconfirmedScanHint.lastAutoFollowUpAt)}
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-800">
+                <input
+                  type="checkbox"
+                  checked={remEnabled}
+                  onChange={(e) => {
+                    remDirtyRef.current = true;
+                    setRemEnabled(e.target.checked);
+                  }}
+                  className="h-4 w-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                />
+                Bật tự động nhắc vào nhóm CTV &amp; 🫘 (kèm ảnh cắt thẻ đơn)
+              </label>
+              {data?.unconfirmedScanHint?.lastSyncAt && (
+                <span className="text-[11px] text-slate-400">
+                  Quét gần nhất: {formatDateTime(data.unconfirmedScanHint.lastSyncAt)}
+                </span>
+              )}
+            </div>
           </div>
 
           <div className="lg:col-span-6">
