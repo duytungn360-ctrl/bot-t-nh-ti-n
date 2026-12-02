@@ -19,6 +19,7 @@ import { BigoService } from "../src/services/bigoService.js";
 import {
   parseCtvCommand,
   parseDapThuMessage,
+  parseNapTikMessage,
   parseVietnameseNumber,
 } from "../src/services/commandParser.js";
 import { ConfigService } from "../src/services/configService.js";
@@ -31,6 +32,7 @@ import {
 import {
   isPoSpecialGroupName,
   isThuGroupName,
+  isTikImportGroupName,
   LedgerService,
   shouldAutoEnableGroup,
 } from "../src/services/ledger.js";
@@ -5159,6 +5161,246 @@ test("Bigo 2nd confirmation bill protection: all 5 set-difference cases + polite
     assert.equal(case5Res.entry, null);
     assert.equal(case5Res.zaloReplyText, "Cảm ơn đã xác nhận đơn!");
     assert.equal(ledger.getCurrentBalance(g.id), balAfterOld);
+  } finally {
+    db.close();
+    fs.rmSync(tempUploads, { recursive: true, force: true });
+  }
+});
+
+test("Nạp xu Tik: strict 2-line Tik\\n10k syntax, CTV/🫘 debit mode (-), ✅ Nạp Tik 277 credit mode (+) + ADM CK payback, anti-Đập-thụ collision", async () => {
+  // 1. Strict parser checks
+  assert.deepEqual(parseNapTikMessage("Tik\n10k"), { tikAmount: 10_000 });
+  assert.deepEqual(parseNapTikMessage("tik\n2.5k"), { tikAmount: 2_500 });
+  assert.deepEqual(parseNapTikMessage("TIK\n10k5"), { tikAmount: 10_500 });
+  assert.deepEqual(parseNapTikMessage("Tick\n100K"), { tikAmount: 100_000 });
+  // Must have newline & mandatory 'k' suffix!
+  assert.equal(parseNapTikMessage("Tik 10k"), null);
+  assert.equal(parseNapTikMessage("Tik\n10000"), null);
+  assert.equal(parseNapTikMessage("Tik\n10kc"), null);
+  assert.equal(parseNapTikMessage("Mua Tik\n10k"), null);
+  assert.equal(parseNapTikMessage("Tik\n10k 283.5"), null);
+  // MUST NEVER collide with Đập thụ!
+  assert.equal(parseDapThuMessage("Tik\n10k"), null);
+  assert.equal(parseDapThuMessage("tick\n10k"), null);
+
+  // Command parser checks
+  assert.deepEqual(parseCtvCommand("@bot rate tik 283.5"), {
+    type: "set_tik_rate",
+    rate: 283.5,
+    applyGlobal: false,
+  });
+  assert.deepEqual(parseCtvCommand("@Hồ Ly rate tik 277"), {
+    type: "set_tik_rate",
+    rate: 277,
+    applyGlobal: false,
+  });
+  assert.deepEqual(parseCtvCommand("@Bot rate tik chung 283.5"), {
+    type: "set_tik_rate",
+    rate: 283.5,
+    applyGlobal: true,
+  });
+  assert.deepEqual(parseCtvCommand("@Bot rate tik 0"), {
+    type: "set_tik_rate",
+    rate: 0,
+    applyGlobal: false,
+  });
+  assert.equal(parseCtvCommand("rate tik 283.5"), null); // requires @Bot!
+
+  // Group name auto-enable & mode detection
+  assert.equal(isTikImportGroupName("✅ Nạp Tik 277"), true);
+  assert.equal(isTikImportGroupName("Nạp Tik 277"), true);
+  assert.equal(isTikImportGroupName("CTV Huyền My 💎"), false);
+  assert.equal(shouldAutoEnableGroup("✅ Nạp Tik 277"), true);
+
+  const db = new AppDatabase(":memory:");
+  const config = new ConfigService(db);
+  const ledger = new LedgerService(db);
+  const bcms = new BcmsService(db, ledger, config);
+  const bigo = new BigoService(db, ledger, config);
+  const parser = new GeminiBillParser(config);
+  const tempUploads = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-tik-test-"));
+
+  try {
+    const processor = new MessageProcessor(ledger, config, parser, tempUploads, bcms, bigo);
+    ledger.upsertAdmin({ zaloUserId: "u-tung", displayName: "Nguyễn Duy Tùng", role: "owner" });
+    ledger.upsertAdmin({ zaloUserId: "u-nhi", displayName: "Lê Diễm Nhi", role: "owner" });
+
+    const ctvGroup = ledger.upsertGroup({
+      zaloGroupId: "100001001",
+      name: "CTV Huyền My 💎",
+    });
+    const beanGroup = ledger.upsertGroup({
+      zaloGroupId: "100001002",
+      name: "🫘Bling rút đậu_Hồ Ly",
+    });
+    const tikImportGroup = ledger.upsertGroup({
+      zaloGroupId: "100001003",
+      name: "✅ Nạp Tik 277",
+    });
+
+    assert.equal(ctvGroup.isActive, true);
+    assert.equal(ctvGroup.tikMode, "debit");
+    assert.equal(beanGroup.isActive, true);
+    assert.equal(beanGroup.tikMode, "debit");
+    assert.equal(tikImportGroup.isActive, true);
+    assert.equal(tikImportGroup.tikMode, "credit");
+
+    // Non-owner CANNOT set rate tik!
+    const denied = await processor.handleTextMessage({
+      group: ctvGroup,
+      senderZaloId: "u-khach",
+      senderName: "Khách",
+      text: "@bot rate tik 283.5",
+    });
+    assert.equal(denied.unauthorized, true);
+
+    // Part 2: Owner sets "@bot rate tik 277" in "✅ Nạp Tik 277"
+    const set277 = await processor.handleTextMessage({
+      group: tikImportGroup,
+      senderZaloId: "u-tung",
+      senderName: "Nguyễn Duy Tùng",
+      text: "@bot rate tik 277",
+    });
+    assert.ok(set277.replyText?.includes("277"));
+    assert.equal(ledger.getGroupById(tikImportGroup.id)?.tikRate, 277);
+
+    // Part 1: Owner sets "@Bot rate tik chung 283.5" -> applies to CTV & 🫘 ONLY (NEVER overwrites ✅ Nạp Tik 277!)
+    const setGlobal = await processor.handleTextMessage({
+      group: ctvGroup,
+      senderZaloId: "u-tung",
+      senderName: "Nguyễn Duy Tùng",
+      text: "@Bot rate tik chung 283.5",
+    });
+    assert.ok(setGlobal.replyText?.includes("283.5"));
+    assert.equal(ledger.getGroupById(ctvGroup.id)?.tikRate, 283.5);
+    assert.equal(ledger.getGroupById(beanGroup.id)?.tikRate, 283.5);
+    assert.equal(ledger.getGroupById(tikImportGroup.id)?.tikRate, 277);
+
+    // Part 1A (CTV group): Customer ordering "Tik\n10k" is IGNORED (only ADM bills after topping up!)
+    const custOrderCtv = await processor.handleTextMessage({
+      group: ledger.getGroupById(ctvGroup.id)!,
+      senderZaloId: "u-ctv-my",
+      senderName: "Huyền My",
+      text: "Tik\n10k",
+    });
+    assert.equal(custOrderCtv.ignored, true);
+    assert.equal(ledger.getCurrentBalance(ctvGroup.id), 0);
+
+    // ADM tops up and sends "Tik\n10k" -> customer owes -2,835,000 VNĐ!
+    const admTikCtv = await processor.handleTextMessage({
+      group: ledger.getGroupById(ctvGroup.id)!,
+      senderZaloId: "u-tung",
+      senderName: "Nguyễn Duy Tùng",
+      text: "Tik\n10k",
+    });
+    assert.equal(
+      admTikCtv.replyText,
+      "Nạp Tik 10.000*283.5=2.835.000 VNĐ\nCòn Nợ: -2.835.000 VNĐ"
+    );
+    assert.equal(ledger.getCurrentBalance(ctvGroup.id), -2_835_000);
+
+    // Part 1B (🫘 group with BOTH thuRate=320 AND tikRate=283.5):
+    // Seed +5,000,000 credit balance; ADM sends "Tik\n10k" -> deducts -2,835,000 (NOT Đập thụ +3,200,000!)
+    ledger.updateGroup(beanGroup.id, { thuRate: 320 });
+    ledger.setTargetBalance({ groupId: beanGroup.id, targetBalance: 5_000_000 });
+    const admTikBean = await processor.handleTextMessage({
+      group: ledger.getGroupById(beanGroup.id)!,
+      senderZaloId: "u-nhi",
+      senderName: "Lê Diễm Nhi",
+      text: "Tik\n10k",
+    });
+    assert.equal(
+      admTikBean.replyText,
+      "Nạp Tik 10.000*283.5=2.835.000 VNĐ\nDư: 2.165.000 VNĐ"
+    );
+    assert.equal(admTikBean.attachmentPath, undefined);
+    assert.equal(ledger.getCurrentBalance(beanGroup.id), 2_165_000);
+
+    // Regular Đập thụ ("Bling\n10k") in the SAME 🫘 group still credits +3,200,000 normally!
+    const thuInBean = await processor.handleTextMessage({
+      group: ledger.getGroupById(beanGroup.id)!,
+      senderZaloId: "u-idol",
+      senderName: "Bling",
+      text: "Bling\n10k",
+    });
+    assert.ok(thuInBean.replyText?.startsWith("Đập thụ:"));
+    assert.equal(ledger.getCurrentBalance(beanGroup.id), 2_165_000 + 3_200_000);
+
+    // Part 2 ("✅ Nạp Tik 277" — credit mode): Customer (supplier) writes "Tik\n10k" -> +2,770,000 Dư!
+    const supplierTik = await processor.handleTextMessage({
+      group: ledger.getGroupById(tikImportGroup.id)!,
+      senderZaloId: "u-supplier-tik",
+      senderName: "Đầu Mối Tik",
+      text: "Tik\n10k",
+    });
+    assert.equal(
+      supplierTik.replyText,
+      "Nạp Tik 10.000*277=2.770.000 VNĐ\nDư: 2.770.000 VNĐ"
+    );
+    assert.equal(ledger.getCurrentBalance(tikImportGroup.id), 2_770_000);
+
+    // Global debt report includes "✅ Nạp Tik 277" under "Nhóm Nạp Tik"
+    const report = bcms.buildGlobalDebtAndKcReport({ includeZero: false });
+    assert.equal(report.tikRows?.length, 1);
+    assert.equal(report.tikRows?.[0].groupName, "✅ Nạp Tik 277");
+    assert.equal(report.tikRows?.[0].balanceVnd, 2_770_000);
+    assert.ok(report.zaloMessages.join("\n").includes("Nhóm Nạp Tik"));
+
+    // ADM transfers 2,000,000 đ (outgoing bill) -> subtracts from positive balance (+2,770,000 -> +770,000)!
+    const admPay1 = await processor.handleImageMessage({
+      group: ledger.getGroupById(tikImportGroup.id)!,
+      senderZaloId: "u-tung",
+      senderName: "Nguyễn Duy Tùng",
+      imageBuffer: Buffer.from("img-tik-pay-2m"),
+      preParsed: {
+        documentType: "transfer_bill",
+        isTransferBill: true,
+        transferStatus: "success",
+        amount: 2_000_000,
+        currency: "VND",
+        bankName: "Techcombank",
+        senderName: "NGUYEN DUY TUNG",
+        senderAccount: "1900111222",
+        receiverName: "DAU MOI TIK",
+        receiverAccount: "0988777666",
+        receiverBank: "MB Bank",
+        transactionCode: "FT2612020001",
+        transferTime: "2026-12-02 19:00:00",
+        memo: "Tra tien xu tik",
+        confidence: 0.99,
+        reasoning: "ADM outgoing transfer",
+      },
+    });
+    assert.ok(admPay1.replyText?.includes("ADMIN CK: -2,000,000 đ"));
+    assert.equal(ledger.getCurrentBalance(tikImportGroup.id), 770_000);
+
+    // ADM transfers remaining 770,000 đ -> balance becomes 0!
+    const admPay2 = await processor.handleImageMessage({
+      group: ledger.getGroupById(tikImportGroup.id)!,
+      senderZaloId: "u-nhi",
+      senderName: "Lê Diễm Nhi",
+      imageBuffer: Buffer.from("img-tik-pay-770k"),
+      preParsed: {
+        documentType: "transfer_bill",
+        isTransferBill: true,
+        transferStatus: "success",
+        amount: 770_000,
+        currency: "VND",
+        bankName: "Techcombank",
+        senderName: "LE DIEM NHI",
+        senderAccount: "1900333444",
+        receiverName: "DAU MOI TIK",
+        receiverAccount: "0988777666",
+        receiverBank: "MB Bank",
+        transactionCode: "FT2612020002",
+        transferTime: "2026-12-02 19:05:00",
+        memo: "Thanh toan not xu tik",
+        confidence: 0.99,
+        reasoning: "ADM outgoing transfer",
+      },
+    });
+    assert.ok(admPay2.replyText?.includes("ADMIN CK: -770,000 đ"));
+    assert.equal(ledger.getCurrentBalance(tikImportGroup.id), 0);
   } finally {
     db.close();
     fs.rmSync(tempUploads, { recursive: true, force: true });

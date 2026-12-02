@@ -21,6 +21,7 @@ import type {
   LedgerEntryType,
   OwnerBankAccount,
   ThuMode,
+  TikMode,
   TransferBill,
 } from "../types.js";
 
@@ -30,13 +31,40 @@ function shortCode(prefix: string): string {
 
 /**
  * Default auto-enable rule: groups whose name starts with "CTV" (case-insensitive),
- * "🫘", or "Thụ" are enabled automatically by default!
+ * "🫘", "Thụ", or "✅ Nạp Tik ..." are enabled automatically by default!
  */
 export function shouldAutoEnableGroup(groupName: string | null | undefined): boolean {
   const trimmed = String(groupName || "").trim();
   if (!trimmed) return false;
   if (trimmed.startsWith("🫘")) return true;
   if (isThuGroupName(trimmed)) return true;
+  if (isTikImportGroupName(trimmed)) return true;
+  return /^ctv(?=$|[\s\-_.:/|(])/i.test(trimmed);
+}
+
+/**
+ * Returns true for Tik coin supplier/import groups (e.g. "✅ Nạp Tik 277", "Nạp Tik 277").
+ * These groups default to tikMode = "credit" (supplier sells Tik coins to ADM -> +Dư, ADM CK -> -Dư).
+ */
+export function isTikImportGroupName(groupName: string | null | undefined): boolean {
+  const norm = String(groupName || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[đĐ]/g, "d")
+    .replace(/^[^\p{L}\p{N}]+/u, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+  return /^nap\s+tik(?=$|[\s\-_.:/|(\d])/.test(norm);
+}
+
+/**
+ * Returns true for CTV or 🫘 groups (default Tik sell/debit groups when ADM tops up Tik coins for customers).
+ */
+export function isCtvOrBeanGroupName(groupName: string | null | undefined): boolean {
+  const trimmed = String(groupName || "").trim();
+  if (!trimmed) return false;
+  if (trimmed.includes("🫘")) return true;
   return /^ctv(?=$|[\s\-_.:/|(])/i.test(trimmed);
 }
 
@@ -170,6 +198,8 @@ function mapGroup(
     thuRate: Number(row.thu_rate ?? 0),
     thuMode: String(row.thu_mode ?? "credit") === "debit" ? "debit" : "credit",
     poRate: Number(row.po_rate ?? 0),
+    tikRate: Number(row.tik_rate ?? 0),
+    tikMode: String(row.tik_mode ?? "debit") === "credit" ? "credit" : "debit",
     beanRate: Number(row.bean_rate ?? 0),
     beanRateTiers,
     autoApproveThreshold: Number(row.auto_approve_threshold ?? 0.85),
@@ -551,19 +581,23 @@ export class LedgerService {
     const now = new Date().toISOString();
 
     if (existing) {
+      const nextName = params.name.trim() || existing.name;
+      const becameTikImport =
+        !isTikImportGroupName(existing.name) && isTikImportGroupName(nextName);
       this.db
         .prepare(
           `UPDATE groups
-           SET name = ?, is_active = ?, kc_rate = ?, auto_approve_threshold = ?,
+           SET name = ?, is_active = ?, kc_rate = ?, tik_mode = ?, auto_approve_threshold = ?,
                creator_zalo_id = COALESCE(?, creator_zalo_id),
                note = COALESCE(?, note),
                updated_at = ?
            WHERE id = ?`
         )
         .run(
-          params.name.trim() || existing.name,
+          nextName,
           params.isActive !== undefined ? (params.isActive ? 1 : 0) : existing.isActive ? 1 : 0,
           params.kcRate !== undefined ? params.kcRate : existing.kcRate,
+          becameTikImport ? "credit" : existing.tikMode,
           params.autoApproveThreshold !== undefined
             ? params.autoApproveThreshold
             : existing.autoApproveThreshold,
@@ -580,10 +614,19 @@ export class LedgerService {
     const defaultActive =
       params.isActive !== undefined ? Boolean(params.isActive) : shouldAutoEnableGroup(trimmedName);
     const defaultThuMode: ThuMode = isDefaultDebitThuGroupName(trimmedName) ? "debit" : "credit";
+    const defaultTikMode: TikMode = isTikImportGroupName(trimmedName) ? "credit" : "debit";
+    const savedDefaultTikRate = Number(this.database.getSetting("default_tik_rate") ?? 0);
+    const initialTikRate =
+      defaultTikMode === "debit" &&
+      isCtvOrBeanGroupName(trimmedName) &&
+      Number.isFinite(savedDefaultTikRate) &&
+      savedDefaultTikRate > 0
+        ? savedDefaultTikRate
+        : 0;
     this.db
       .prepare(
-        `INSERT INTO groups (id, zalo_group_id, name, is_active, kc_rate, thu_mode, auto_approve_threshold, creator_zalo_id, note, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO groups (id, zalo_group_id, name, is_active, kc_rate, thu_mode, tik_rate, tik_mode, auto_approve_threshold, creator_zalo_id, note, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -592,6 +635,8 @@ export class LedgerService {
         defaultActive ? 1 : 0,
         params.kcRate ?? 0,
         defaultThuMode,
+        initialTikRate,
+        defaultTikMode,
         params.autoApproveThreshold ?? 0.85,
         params.creatorZaloId ?? null,
         params.note ?? null,
@@ -610,6 +655,8 @@ export class LedgerService {
       thuRate?: number;
       thuMode?: ThuMode;
       poRate?: number;
+      tikRate?: number;
+      tikMode?: TikMode;
       beanRate?: number;
       beanRateTiers?: BeanRateTier[] | null;
       autoApproveThreshold?: number;
@@ -739,7 +786,7 @@ export class LedgerService {
       this.db
         .prepare(
           `UPDATE groups
-           SET name = ?, is_active = ?, kc_rate = ?, thu_rate = ?, thu_mode = ?, po_rate = ?, bean_rate = ?, bean_rate_tiers_json = ?,
+           SET name = ?, is_active = ?, kc_rate = ?, thu_rate = ?, thu_mode = ?, po_rate = ?, tik_rate = ?, tik_mode = ?, bean_rate = ?, bean_rate_tiers_json = ?,
                auto_approve_threshold = ?, note = ?,
                bcms_ctv_id = ?, bcms_ctv_name = ?, bcms_sync_mode = ?,
                payout_bank_code = ?, payout_bank_name = ?, payout_account_number = ?, payout_account_name = ?, payout_updated_at = ?,
@@ -753,6 +800,8 @@ export class LedgerService {
           patch.thuRate !== undefined ? patch.thuRate : existing.thuRate,
           patch.thuMode !== undefined ? patch.thuMode : existing.thuMode,
           patch.poRate !== undefined ? patch.poRate : existing.poRate,
+          patch.tikRate !== undefined ? patch.tikRate : existing.tikRate,
+          patch.tikMode !== undefined ? patch.tikMode : existing.tikMode,
           nextBeanRate,
           nextBeanTiersJson,
           patch.autoApproveThreshold !== undefined
@@ -793,6 +842,36 @@ export class LedgerService {
   public deleteGroup(groupId: string): boolean {
     const res = this.db.prepare("DELETE FROM groups WHERE id = ?").run(groupId);
     return Number(res.changes) > 0;
+  }
+
+  /**
+   * Bulk-sets Tik coin sell rate (`tik_rate`) on ALL CTV & 🫘 groups (`tik_mode = 'debit'`),
+   * and persists `default_tik_rate` for newly created CTV & 🫘 groups.
+   * NEVER alters supplier/import groups (`tik_mode = 'credit'` such as "✅ Nạp Tik 277").
+   */
+  public setGlobalCtvBeanTikRate(rate: number): { updatedCount: number } {
+    const cleanRate = Number.isFinite(rate) && rate > 0 ? rate : 0;
+    this.database.setSetting("default_tik_rate", String(cleanRate));
+    const rows = this.db
+      .prepare("SELECT id, name, tik_mode FROM groups")
+      .all() as Array<{ id: string; name: string; tik_mode: string | null }>;
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare("UPDATE groups SET tik_rate = ?, updated_at = ? WHERE id = ?");
+    let updatedCount = 0;
+    this.db.exec("BEGIN");
+    try {
+      for (const row of rows) {
+        if (row.tik_mode === "credit" || isTikImportGroupName(row.name)) continue;
+        if (!isCtvOrBeanGroupName(row.name)) continue;
+        stmt.run(cleanRate, now, row.id);
+        updatedCount += 1;
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    return { updatedCount };
   }
 
   /**
@@ -990,6 +1069,12 @@ export class LedgerService {
       const nextThuRate = target.thuRate > 0 ? target.thuRate : orphan.thuRate;
       const nextThuMode: ThuMode =
         target.thuMode === "debit" || orphan.thuMode === "debit" ? "debit" : "credit";
+      const nextPoRate = target.poRate > 0 ? target.poRate : orphan.poRate;
+      const nextTikRate = target.tikRate > 0 ? target.tikRate : orphan.tikRate;
+      const nextTikMode: TikMode =
+        target.tikMode === "credit" || orphan.tikMode === "credit" || isTikImportGroupName(target.name)
+          ? "credit"
+          : "debit";
       const nextBeanRate = target.beanRate > 0 ? target.beanRate : orphan.beanRate;
       const nextBeanTiers =
         target.beanRateTiers && target.beanRateTiers.length > 0
@@ -1040,7 +1125,7 @@ export class LedgerService {
         this.db
           .prepare(
             `UPDATE groups
-             SET is_active = ?, kc_rate = ?, thu_rate = ?, thu_mode = ?, bean_rate = ?, bean_rate_tiers_json = ?,
+             SET is_active = ?, kc_rate = ?, thu_rate = ?, thu_mode = ?, po_rate = ?, tik_rate = ?, tik_mode = ?, bean_rate = ?, bean_rate_tiers_json = ?,
                  note = ?, bcms_ctv_id = ?, bcms_ctv_name = ?, bcms_sync_mode = ?,
                  payout_bank_code = ?, payout_bank_name = ?, payout_account_number = ?,
                  payout_account_name = ?, payout_updated_at = ?, updated_at = ?
@@ -1051,6 +1136,9 @@ export class LedgerService {
             nextKcRate,
             nextThuRate,
             nextThuMode,
+            nextPoRate,
+            nextTikRate,
+            nextTikMode,
             nextBeanRate,
             nextBeanTiers && nextBeanTiers.length > 0 ? JSON.stringify(nextBeanTiers) : null,
             nextNote,

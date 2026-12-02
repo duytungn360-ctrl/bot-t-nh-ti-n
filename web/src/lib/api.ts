@@ -184,6 +184,8 @@ export const api = {
       thuRate?: number;
       thuMode?: "credit" | "debit";
       poRate?: number;
+      tikRate?: number;
+      tikMode?: "debit" | "credit";
       beanRate?: number;
       beanRateTiers?: BeanRateTier[] | null;
       autoApproveThreshold?: number;

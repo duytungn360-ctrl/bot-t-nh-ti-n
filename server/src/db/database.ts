@@ -342,6 +342,12 @@ export class AppDatabase {
     if (!groupCols.some((c) => c.name === "po_rate")) {
       this.db.exec("ALTER TABLE groups ADD COLUMN po_rate REAL NOT NULL DEFAULT 0;");
     }
+    if (!groupCols.some((c) => c.name === "tik_rate")) {
+      this.db.exec("ALTER TABLE groups ADD COLUMN tik_rate REAL NOT NULL DEFAULT 0;");
+    }
+    if (!groupCols.some((c) => c.name === "tik_mode")) {
+      this.db.exec("ALTER TABLE groups ADD COLUMN tik_mode TEXT NOT NULL DEFAULT 'debit';");
+    }
     if (!groupCols.some((c) => c.name === "thu_mode")) {
       this.db.exec("ALTER TABLE groups ADD COLUMN thu_mode TEXT NOT NULL DEFAULT 'credit';");
       // Smart default: "Thụ ĐLKC CƯỜNG VIUU" is Kiểu 2 (debit = ADM sells thụ to customer)
@@ -533,6 +539,34 @@ export class AppDatabase {
         }
       }
       this.setSetting("migration_clean_non_thu_bean_payout_stk_v1", "1");
+    }
+
+    // One-time migration: automatically enable existing "✅ Nạp Tik ..." supplier/import groups
+    // and set them to tik_mode = 'credit' (supplier sells Tik coins to ADM -> +Dư, ADM transfer -> -Dư).
+    if (this.getSetting("migration_auto_enable_tik_groups_v1") !== "1") {
+      const existingGroups = this.db
+        .prepare("SELECT id, name, is_active, tik_mode FROM groups")
+        .all() as Array<{ id: string; name: string; is_active: number; tik_mode: string | null }>;
+      const now = new Date().toISOString();
+      const enableTikStmt = this.db.prepare(
+        "UPDATE groups SET is_active = 1, tik_mode = 'credit', updated_at = ? WHERE id = ?"
+      );
+      for (const row of existingGroups) {
+        const norm = String(row.name || "")
+          .normalize("NFD")
+          .replace(/[\u0300-\u036f]/g, "")
+          .replace(/[đĐ]/g, "d")
+          .replace(/^[^\p{L}\p{N}]+/u, "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .toLowerCase();
+        if (/^nap\s+tik(?=$|[\s\-_.:/|(\d])/.test(norm)) {
+          if (Number(row.is_active) !== 1 || row.tik_mode !== "credit") {
+            enableTikStmt.run(now, row.id);
+          }
+        }
+      }
+      this.setSetting("migration_auto_enable_tik_groups_v1", "1");
     }
   }
 

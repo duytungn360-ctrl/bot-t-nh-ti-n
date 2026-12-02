@@ -1,4 +1,4 @@
-import type { BeanRateTier, ThuMode } from "../types.js";
+import type { BeanRateTier, ThuMode, TikMode } from "../types.js";
 import { parseBeanRateTiersMessage, parseBeanRateToken } from "./beanRate.js";
 
 export type ParsedCtvCommand =
@@ -8,6 +8,8 @@ export type ParsedCtvCommand =
   | { type: "set_rate"; rate: number }
   | { type: "set_thu_rate"; rate: number }
   | { type: "set_thu_mode"; mode: ThuMode }
+  | { type: "set_tik_rate"; rate: number; applyGlobal: boolean }
+  | { type: "set_tik_mode"; mode: TikMode }
   | { type: "set_po_rate"; rate: number }
   | { type: "set_bean_rate"; rate: number }
   | { type: "set_bean_rate_tiers"; tiers: BeanRateTier[]; applyGlobal: boolean }
@@ -189,7 +191,7 @@ export function parsePoUsdAmount(token: string): number | null {
 }
 
 const KNOWN_COMMAND_START =
-  /(?:^|\s)(\/?(?:add\s*kc|\+\s*kc|ban\s*kc|them\s*kc|tru\s*kc|-\s*kc|hoan\s*kc|sub\s*kc|add\s*po|\+\s*po|nhap\s*po|them\s*po|tru\s*po|-\s*po|sub\s*po|chuyen(?:\s+noi\s+bo)?|set\s*rate\s+(?:kc|dau|thu|po)|rate\s+(?:kc|dau|thu|po)|ck|nhan(?:\s*tien)?|cong(?:\s*tien)?|tra(?:\s*tien)?|tru\s*tien|no\s*them|set\s*no|no\s*cu|set\s*du|check\s*no|cong\s*no|xem\s*no|so\s*du|lich\s*su|ls|chot\s*ngay|chot\s*so|bao\s*cao|undo|hoan\s*tac|duyet|ok|huy|xoa|bat(?:\s*bot)?|tat(?:\s*bot)?|help|lenh|huong\s*dan)(?:\s|$)|\/?(?:du|no)\s+[+-]?\d|\/?no$|[+-]\s*\d)/i;
+  /(?:^|\s)(\/?(?:add\s*kc|\+\s*kc|ban\s*kc|them\s*kc|tru\s*kc|-\s*kc|hoan\s*kc|sub\s*kc|add\s*po|\+\s*po|nhap\s*po|them\s*po|tru\s*po|-\s*po|sub\s*po|chuyen(?:\s+noi\s+bo)?|set\s*rate\s+(?:kc|dau|thu|po|tik|tick)|rate\s+(?:kc|dau|thu|po|tik|tick)|ck|nhan(?:\s*tien)?|cong(?:\s*tien)?|tra(?:\s*tien)?|tru\s*tien|no\s*them|set\s*no|no\s*cu|set\s*du|check\s*no|cong\s*no|xem\s*no|so\s*du|lich\s*su|ls|chot\s*ngay|chot\s*so|bao\s*cao|undo|hoan\s*tac|duyet|ok|huy|xoa|bat(?:\s*bot)?|tat(?:\s*bot)?|help|lenh|huong\s*dan)(?:\s|$)|\/?(?:du|no)\s+[+-]?\d|\/?no$|[+-]\s*\d)/i;
 
 /**
  * Checks whether the message explicitly @mentions the bot.
@@ -444,6 +446,52 @@ export function parseCtvCommand(
     }
     const poRate = parseBeanRateToken(rawToken);
     if (poRate !== null) return { type: "set_po_rate", rate: poRate };
+  }
+
+  // 3e-2. Set Rate Tik ("@Bot rate tik 283.5", "@Bot rate tik 277", "@Bot rate tik chung 283.5", "@Bot rate tik 0")
+  //       STRICTLY requires @Bot mention!
+  const tikGlobalMatch = lower.match(
+    /^(?:set\s+)?rate\s+tic?k\s+(?:chung|all|tat\s+ca)\s+(\S+)$/
+  );
+  if (tikGlobalMatch) {
+    if (!botMentioned) return null;
+    const rawToken = tikGlobalMatch[1].trim();
+    if (/^0+(?:[.,]0+)?$/.test(rawToken)) {
+      return { type: "set_tik_rate", rate: 0, applyGlobal: true };
+    }
+    const tikRate = parseKcRate(rawToken);
+    if (tikRate !== null) return { type: "set_tik_rate", rate: tikRate, applyGlobal: true };
+  }
+
+  const tikRateMatch = lower.match(/^(?:set\s+)?rate\s+tic?k\s+(\S+)$/);
+  if (tikRateMatch) {
+    if (!botMentioned) return null;
+    const rawToken = tikRateMatch[1].trim();
+    if (/^0+(?:[.,]0+)?$/.test(rawToken)) {
+      return { type: "set_tik_rate", rate: 0, applyGlobal: false };
+    }
+    const tikRate = parseKcRate(rawToken);
+    if (tikRate !== null) return { type: "set_tik_rate", rate: tikRate, applyGlobal: false };
+  }
+
+  // 3e-3. Set Chế độ Nạp Tik — STRICTLY requires @Bot mention!
+  //       - "credit" (nhập xu đầu mối, VD "✅ Nạp Tik 277"): Khách nhắn Tik\n10k -> + tiền (Dư), ADM CK -> - tiền
+  //       - "debit"  (nạp xu cho khách, mặc định CTV & 🫘):  Chỉ ADM nhắn Tik\n10k -> - tiền (khách nợ thêm)
+  if (botMentioned) {
+    if (
+      /^(?:(?:set|cai)\s+)?(?:che\s+do\s+)?(?:tic?k\s+(?:nhap|kieu\s*1|khach|duong|cong|credit)|nhap\s+tic?k)$/.test(
+        lower
+      )
+    ) {
+      return { type: "set_tik_mode", mode: "credit" };
+    }
+    if (
+      /^(?:(?:set|cai)\s+)?(?:che\s+do\s+)?(?:tic?k\s+(?:ban|kieu\s*2|adm|admin|am|tru|debit)|ban\s+tic?k)$/.test(
+        lower
+      )
+    ) {
+      return { type: "set_tik_mode", mode: "debit" };
+    }
   }
 
   // 3f. Add PO USD ("@Bot add po 6415", "@bot add po 54,674.00", "@bot add po 6415 26350", "@bot add po 6415*26350")
@@ -859,6 +907,7 @@ function isValidDapThuLabel(label: string): boolean {
   if (/^[@/!]/.test(label) || label.includes("?") || /https?:\/\//i.test(label)) return false;
   if (label.split(/\s+/).length > 6) return false;
   const labelAscii = stripDiacritics(label).toLowerCase();
+  if (/^(?:tik|tick)$/i.test(labelAscii)) return false; // Reserved strictly for 2-line Nạp xu Tik ("Tik\n10k")
   if (
     /^(?:add\s*kc|tru\s*kc|rate\b|set\s*rate|chuyen\b|duyet\b|xoa\b|huy\b|bao\s*cao|stk\b|so\s*tk\b|ngan\s*hang\b|nh\b|cong\s*tien|tru\s*tien|ck\b|qr\b)/.test(
       labelAscii
@@ -1040,4 +1089,33 @@ export function parseDapThuMessage(
   }
 
   return null;
+}
+
+/**
+ * Strictly parses the 2-line Nạp xu Tik message:
+ *   Tik
+ *   10k
+ * Rules:
+ *  - MUST have exactly 2 non-empty lines (1-line "Tik 10k" is strictly rejected).
+ *  - Line 1 MUST be "Tik" (or "Tick", case-insensitive).
+ *  - Line 2 MUST be a quantity with mandatory "k" suffix (e.g. "10k", "2.5k", "2,5k", "10k5", "100K").
+ *    Bare numbers like "10000" without "k" are strictly rejected!
+ */
+export function parseNapTikMessage(rawText: string): { tikAmount: number } | null {
+  if (!rawText || !rawText.trim()) return null;
+
+  const lines = rawText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  if (lines.length !== 2) return null;
+
+  const line1 = stripDiacritics(lines[0]).toLowerCase().trim();
+  if (!/^(?:tik|tick)$/.test(line1)) return null;
+
+  const qtyInfo = parseDapThuQtyToken(lines[1]);
+  if (!qtyInfo) return null;
+
+  return { tikAmount: qtyInfo.qty };
 }

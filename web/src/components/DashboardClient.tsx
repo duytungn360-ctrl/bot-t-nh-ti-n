@@ -615,6 +615,17 @@ export function DashboardClient() {
                             PO {g.poRate}
                           </span>
                         )}
+                        {(g.tikRate ?? 0) > 0 && (
+                          <span
+                            className={`rounded px-1.5 py-0.2 font-mono font-semibold ${
+                              g.tikMode === "credit"
+                                ? "bg-teal-100 text-teal-800"
+                                : "bg-fuchsia-100 text-fuchsia-800"
+                            }`}
+                          >
+                            tik {g.tikRate} {g.tikMode === "credit" ? "(+)" : "(-)"}
+                          </span>
+                        )}
                         <span
                           className={`font-mono font-bold ${
                             g.currentBalance < 0

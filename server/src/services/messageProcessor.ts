@@ -26,6 +26,7 @@ import {
   isBotMentioned,
   parseCtvCommand,
   parseDapThuMessage,
+  parseNapTikMessage,
   type MentionSpan,
 } from "./commandParser.js";
 import type { ConfigService } from "./configService.js";
@@ -613,6 +614,61 @@ export class MessageProcessor {
       const bankHandled = await this.handleBeanGroupBankMessages(ctx, isAdmin);
       if (bankHandled) return bankHandled;
 
+      // "Nạp xu Tik" strict 2-line calculation (`Tik\n10k`, mandatory "k" suffix):
+      //  - Runs BEFORE Đập thụ so `Tik\n10k` is NEVER hijacked by Đập thụ in 🫘/Thụ groups!
+      //  - tikMode === "debit" (default for CTV & 🫘 groups): ADM nạp xu Tik cho khách -> CHỈ ADM nhắn mới tính âm (- tiền, khách nợ thêm)!
+      //  - tikMode === "credit" (default for "✅ Nạp Tik ..." groups): Anh nhập xu Tik từ đầu mối -> khách (hoặc ADM) nhắn tính dương (+ Dư), ADM CK trừ vào Dư!
+      if (ctx.group.isActive) {
+        const napTik = parseNapTikMessage(ctx.text);
+        if (napTik) {
+          const effectiveRate = ctx.group.tikRate;
+          if (effectiveRate <= 0) {
+            return { replyText: null, ignored: true };
+          }
+          const isCreditMode = ctx.group.tikMode === "credit";
+          if (!isCreditMode && !isAdmin) {
+            // Security: in CTV & 🫘 groups, customer ordering "Tik\n10k" MUST NOT bill; only ADM after topping up!
+            return { replyText: null, ignored: true };
+          }
+
+          const absVnd = Math.round(napTik.tikAmount * effectiveRate);
+          const vndDelta = isCreditMode ? absVnd : -absVnd;
+          const entry = this.ledger.addEntry({
+            groupId: ctx.group.id,
+            entryType: isCreditMode ? "manual_credit" : "manual_debit",
+            kcAmount: 0,
+            rateUsed: effectiveRate,
+            vndDelta,
+            note: `Nạp Tik ${formatDotNumber(napTik.tikAmount)}*${formatRate(effectiveRate)}`,
+            createdByZaloId: ctx.senderZaloId,
+            createdByName: ctx.senderName,
+            sourceMessageId: ctx.sourceMessageId ?? null,
+          });
+          this.ledger.addLog(
+            "info",
+            "ledger.nap_tik",
+            `${ctx.senderName} nạp Tik (${isCreditMode ? "Nhập xu +" : "Nạp cho khách -"}): ${formatDotNumber(napTik.tikAmount)}*${formatRate(effectiveRate)} = ${formatSignedVnd(vndDelta)}`,
+            ctx.group.id
+          );
+
+          const roundedBal = Math.round(entry.balanceAfter);
+          const balanceLine =
+            roundedBal < 0
+              ? `Còn Nợ: ${formatDotNumber(roundedBal)} VNĐ`
+              : roundedBal > 0
+                ? `Dư: ${formatDotNumber(roundedBal)} VNĐ`
+                : "Còn Nợ: 0 VNĐ (Đã hết nợ)";
+
+          return {
+            replyText: [
+              `Nạp Tik ${formatDotNumber(napTik.tikAmount)}*${formatRate(effectiveRate)}=${formatDotNumber(absVnd)} VNĐ`,
+              balanceLine,
+            ].join("\n"),
+            entry,
+          };
+        }
+      }
+
       // "Đập thụ" calculation in Thụ groups, 🫘 groups, or any group with `thuRate > 0`:
       //  - Standard 2-line `abc\n10k` uses group's configured `thuRate`.
       //  - Inline-rate shorthand `abc 10k 320` or `abc\n10k 320` (STRICTLY ADM-only for security!)
@@ -722,6 +778,8 @@ export class MessageProcessor {
       cmd.type === "set_rate" ||
       cmd.type === "set_thu_rate" ||
       cmd.type === "set_thu_mode" ||
+      cmd.type === "set_tik_rate" ||
+      cmd.type === "set_tik_mode" ||
       (cmd.type === "set_po_rate" && !isPoOpenCommand) ||
       (cmd.type === "add_po" && !isPoOpenCommand) ||
       cmd.type === "set_bean_rate" ||
@@ -808,6 +866,7 @@ export class MessageProcessor {
             "🤖 LỆNH SỔ CÔNG NỢ CTV KIM CƯƠNG",
             "━━━━━━━━━━━━━━━━━━━━",
             "• @Bot rate kc 469 — Đặt giá KC riêng cho nhóm (bắt buộc @Bot + rate kc)",
+            "• @Bot rate tik 283.5 (hoặc @Bot rate tik chung 283.5) — Đặt rate nạp xu Tik (gõ 2 dòng: Tik ↵ 10k)",
             "• @Bot rate đậu 25000 (hoặc dán bảng giá rút đậu theo bậc đô) — Đặt rate rút đậu Bigo",
             "• add kc 50k (hoặc add kc 300k 462 để tính rate riêng cho đơn đó) — Bán KC, ghi âm nợ",
             "• @Bot chuyển <tên CTV> 200k — Chuyển nội bộ BCMS (KHÔNG tính tiền)",
@@ -882,6 +941,57 @@ export class MessageProcessor {
             cmd.rate > 0
               ? `rate Po đã sét: ${formatRate(cmd.rate)}`
               : "Đã tắt rate Po cho nhóm này.",
+        };
+      }
+
+      case "set_tik_rate": {
+        if (cmd.applyGlobal) {
+          const res = this.ledger.setGlobalCtvBeanTikRate(cmd.rate);
+          this.ledger.addLog(
+            "info",
+            "tik_rate.updated_global",
+            `${ctx.senderName} đặt rate Tik chung ${formatRate(cmd.rate)} cho ${res.updatedCount} nhóm CTV & 🫘`,
+            ctx.group.id
+          );
+          return {
+            replyText:
+              cmd.rate > 0
+                ? `✅ Đã đặt rate Tik chung ${formatRate(cmd.rate)} cho ${res.updatedCount} nhóm CTV & 🫘 (không ảnh hưởng nhóm nhập Tik).`
+                : `Đã tắt rate Tik chung cho ${res.updatedCount} nhóm CTV & 🫘.`,
+          };
+        }
+        this.ledger.updateGroup(ctx.group.id, { tikRate: cmd.rate });
+        this.ledger.addLog(
+          "info",
+          "tik_rate.updated",
+          `${ctx.senderName} đặt rate Tik nhóm "${ctx.group.name}" thành ${formatRate(cmd.rate)} (${ctx.group.tikMode})`,
+          ctx.group.id
+        );
+        const modeHint =
+          ctx.group.tikMode === "credit"
+            ? " (nhóm nhập xu: khách gõ Tik ↵ 10k cộng Dư +, ADM CK trừ Dư)"
+            : " (nạp cho khách: ADM gõ Tik ↵ 10k tính nợ -)";
+        return {
+          replyText:
+            cmd.rate > 0
+              ? `✅ Đã đặt rate Tik: ${formatRate(cmd.rate)}${modeHint}`
+              : "Đã tắt rate Tik cho nhóm này.",
+        };
+      }
+
+      case "set_tik_mode": {
+        this.ledger.updateGroup(ctx.group.id, { tikMode: cmd.mode });
+        this.ledger.addLog(
+          "info",
+          "tik_mode.updated",
+          `${ctx.senderName} đổi chế độ Nạp Tik nhóm "${ctx.group.name}" sang ${cmd.mode === "credit" ? "Nhập xu (+)" : "Nạp cho khách (-)"}`,
+          ctx.group.id
+        );
+        return {
+          replyText:
+            cmd.mode === "credit"
+              ? "✅ Đã đặt chế độ Nạp Tik: Nhập xu đầu mối (+) — khách nhắn Tik ↵ 10k cộng Dư, ADM chuyển khoản trừ Dư."
+              : "✅ Đã đặt chế độ Nạp Tik: Nạp cho khách (-) — chỉ ADM nhắn Tik ↵ 10k mới tính âm nợ thêm.",
         };
       }
 

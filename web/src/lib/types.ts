@@ -223,6 +223,7 @@ export interface BcmsDashboardData {
 }
 
 export type ThuMode = "credit" | "debit";
+export type TikMode = "debit" | "credit";
 
 export interface Group {
   id: string;
@@ -233,6 +234,8 @@ export interface Group {
   thuRate?: number;
   thuMode?: ThuMode;
   poRate?: number;
+  tikRate?: number;
+  tikMode?: TikMode;
   beanRate?: number;
   beanRateTiers?: BeanRateTier[] | null;
   autoApproveThreshold: number;

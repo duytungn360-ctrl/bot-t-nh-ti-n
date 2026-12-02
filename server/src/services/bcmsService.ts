@@ -25,7 +25,7 @@ import {
   formatRate,
   formatSignedVnd,
 } from "./format.js";
-import { isThuGroupName, type LedgerService } from "./ledger.js";
+import { isThuGroupName, isTikImportGroupName, type LedgerService } from "./ledger.js";
 
 function taskCode(): string {
   return `M${crypto.randomInt(1000, 9999)}`;
@@ -544,6 +544,7 @@ export class BcmsService {
     const allCtvRows: GlobalDebtReportRow[] = [];
     const allBeanRows: GlobalDebtReportRow[] = [];
     const allThuRows: GlobalDebtReportRow[] = [];
+    const allTikRows: GlobalDebtReportRow[] = [];
 
     for (const g of allGroups) {
       // Automatically exclude synthetic demo/local seed groups (e.g. demo-ctv-001) on production
@@ -558,7 +559,13 @@ export class BcmsService {
         !isCtv &&
         (g.isActive || g.currentBalance !== 0) &&
         (isThuGroupName(trimmedName) || g.thuRate > 0);
-      if (!isBean && !isCtv && !isThu) continue;
+      const isTik =
+        !isBean &&
+        !isCtv &&
+        !isThu &&
+        (g.isActive || g.currentBalance !== 0) &&
+        (isTikImportGroupName(trimmedName) || g.tikRate > 0);
+      if (!isBean && !isCtv && !isThu && !isTik) continue;
 
       const ctvItems: BcmsCtvBalanceItem[] = (g.bcmsCtvs ?? []).map((mapped) => {
         const dir = ctvById.get(mapped.bcmsUserId);
@@ -586,13 +593,14 @@ export class BcmsService {
         groupId: g.id,
         zaloGroupId: g.zaloGroupId,
         groupName: g.name,
-        category: isBean ? "bean" : isThu ? "thu" : "ctv",
+        category: isBean ? "bean" : isThu ? "thu" : isTik ? "tik" : "ctv",
         balanceVnd: g.currentBalance,
         totalKcBalance,
         ctvs: ctvItems,
       };
       if (isBean) allBeanRows.push(row);
       else if (isThu) allThuRows.push(row);
+      else if (isTik) allTikRows.push(row);
       else allCtvRows.push(row);
     }
 
@@ -604,6 +612,7 @@ export class BcmsService {
     allCtvRows.sort(sortDebtToCredit);
     allBeanRows.sort(sortDebtToCredit);
     allThuRows.sort(sortDebtToCredit);
+    allTikRows.sort(sortDebtToCredit);
 
     const shouldKeep = (r: GlobalDebtReportRow) =>
       includeZero || r.balanceVnd !== 0 || (r.ctvs.length > 0 && r.totalKcBalance !== 0);
@@ -611,10 +620,11 @@ export class BcmsService {
     const ctvRows = allCtvRows.filter(shouldKeep);
     const beanRows = allBeanRows.filter(shouldKeep);
     const thuRows = allThuRows.filter(shouldKeep);
+    const tikRows = allTikRows.filter(shouldKeep);
     const hiddenZeroCtvCount = allCtvRows.length - ctvRows.length;
     const hiddenZeroBeanCount = allBeanRows.length - beanRows.length;
 
-    const allIncluded = [...ctvRows, ...beanRows, ...thuRows];
+    const allIncluded = [...ctvRows, ...beanRows, ...thuRows, ...tikRows];
     let totalDebtVnd = 0;
     let totalCreditVnd = 0;
     let grandTotalKc = 0;
@@ -692,6 +702,12 @@ export class BcmsService {
         blocks: thuRows.map(formatRowBlock),
       });
     }
+    if (tikRows.length > 0) {
+      sections.push({
+        title: `━━ Nhóm Nạp Tik (${tikRows.length} nhóm) ━━`,
+        blocks: tikRows.map(formatRowBlock),
+      });
+    }
 
     const netSign = netBalanceVnd > 0 ? "+" : netBalanceVnd < 0 ? "-" : "";
     const footerLines = [
@@ -752,6 +768,7 @@ export class BcmsService {
       ctvRows,
       beanRows,
       thuRows,
+      tikRows,
       hiddenZeroCtvCount,
       hiddenZeroBeanCount,
       totalDebtVnd,

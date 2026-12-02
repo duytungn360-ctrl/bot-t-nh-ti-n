@@ -333,6 +333,8 @@ export function createApiRouter(deps: {
         thuRate: z.number().nonnegative().optional(),
         thuMode: z.enum(["credit", "debit"]).optional(),
         poRate: z.number().nonnegative().optional(),
+        tikRate: z.number().nonnegative().optional(),
+        tikMode: z.enum(["debit", "credit"]).optional(),
         beanRate: z.number().nonnegative().optional(),
         beanRateTiers: z.array(beanRateTierSchema).max(30).nullable().optional(),
         autoApproveThreshold: z.number().min(0.5).max(1).optional(),

@@ -165,7 +165,7 @@ export interface GlobalDebtReportRow {
   groupId: string;
   zaloGroupId: string;
   groupName: string;
-  category: "ctv" | "bean" | "thu";
+  category: "ctv" | "bean" | "thu" | "tik";
   balanceVnd: number;
   totalKcBalance: number;
   ctvs: BcmsCtvBalanceItem[];
@@ -179,6 +179,7 @@ export interface GlobalDebtReport {
   ctvRows: GlobalDebtReportRow[];
   beanRows: GlobalDebtReportRow[];
   thuRows?: GlobalDebtReportRow[];
+  tikRows?: GlobalDebtReportRow[];
   hiddenZeroCtvCount: number;
   hiddenZeroBeanCount: number;
   totalDebtVnd: number;
@@ -235,6 +236,7 @@ export interface BcmsTask {
 }
 
 export type ThuMode = "credit" | "debit";
+export type TikMode = "debit" | "credit";
 
 export interface Group {
   id: string;
@@ -245,6 +247,8 @@ export interface Group {
   thuRate: number;
   thuMode: ThuMode;
   poRate: number;
+  tikRate: number;
+  tikMode: TikMode;
   beanRate: number;
   beanRateTiers: BeanRateTier[] | null;
   autoApproveThreshold: number;

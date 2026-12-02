@@ -15,7 +15,7 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { api, formatDateTime, formatNumber, formatSignedVnd, formatVnd } from "@/lib/api";
-import type { GroupSummary, LedgerEntry, ThuMode, VietBankOption } from "@/lib/types";
+import type { GroupSummary, LedgerEntry, ThuMode, TikMode, VietBankOption } from "@/lib/types";
 
 interface LedgerTabProps {
   summary: GroupSummary;
@@ -68,6 +68,12 @@ export function LedgerTab({
   );
   const [savingPoRate, setSavingPoRate] = useState(false);
 
+  const [tikRateInput, setTikRateInput] = useState(
+    (summary.group.tikRate ?? 0) > 0 ? String(summary.group.tikRate) : ""
+  );
+  const [tikMode, setTikMode] = useState<TikMode>(summary.group.tikMode ?? "debit");
+  const [savingTik, setSavingTik] = useState(false);
+
   const [vietBanks, setVietBanks] = useState<VietBankOption[]>([]);
   const [payoutBankCode, setPayoutBankCode] = useState(summary.group.payoutBankCode ?? "");
   const [payoutAccountNumber, setPayoutAccountNumber] = useState(
@@ -97,6 +103,8 @@ export function LedgerTab({
     setThuRateInput((summary.group.thuRate ?? 0) > 0 ? String(summary.group.thuRate) : "");
     setThuMode(summary.group.thuMode ?? "credit");
     setPoRateInput((summary.group.poRate ?? 0) > 0 ? String(summary.group.poRate) : "");
+    setTikRateInput((summary.group.tikRate ?? 0) > 0 ? String(summary.group.tikRate) : "");
+    setTikMode(summary.group.tikMode ?? "debit");
     setPayoutBankCode(summary.group.payoutBankCode ?? "");
     setPayoutAccountNumber(summary.group.payoutAccountNumber ?? "");
     setPayoutAccountName(summary.group.payoutAccountName ?? "");
@@ -110,6 +118,8 @@ export function LedgerTab({
     summary.group.thuRate,
     summary.group.thuMode,
     summary.group.poRate,
+    summary.group.tikRate,
+    summary.group.tikMode,
     summary.group.payoutBankCode,
     summary.group.payoutAccountNumber,
     summary.group.payoutAccountName,
@@ -172,6 +182,33 @@ export function LedgerTab({
       onNotify(err instanceof Error ? err.message : "Lỗi lưu cấu hình Đập thụ.", "error");
     } finally {
       setSavingThu(false);
+    }
+  }
+
+  async function handleSaveTikConfig(nextModeOverride?: TikMode) {
+    const cleaned = tikRateInput.trim().replace(",", ".");
+    const num = cleaned === "" ? 0 : Number(cleaned);
+    if (!Number.isFinite(num) || num < 0) {
+      onNotify("Rate Tik phải >= 0 (VD: 283.5 hoặc 277, nhập 0 để tắt).", "error");
+      return;
+    }
+    const modeToSave = nextModeOverride ?? tikMode;
+    setSavingTik(true);
+    try {
+      await api.updateGroup(summary.group.id, { tikRate: num, tikMode: modeToSave });
+      setTikMode(modeToSave);
+      await onRefresh();
+      onNotify(
+        `Đã lưu Nạp xu Tik: ${num > 0 ? `Rate ${num}` : "Tắt rate Tik"} • ${
+          modeToSave === "credit"
+            ? "Nhập xu đầu mối (+ Dư, khách gõ Tik ↵ 10k)"
+            : "Nạp cho khách (- Nợ, chỉ ADM gõ Tik ↵ 10k)"
+        }`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Lỗi lưu cấu hình Nạp Tik.", "error");
+    } finally {
+      setSavingTik(false);
     }
   }
 
@@ -711,6 +748,118 @@ export function LedgerTab({
             )}
           </form>
         )}
+      </div>
+
+      {/* Per-Group Nạp xu Tik Card */}
+      <div className="rounded-2xl border border-fuchsia-200 bg-gradient-to-br from-fuchsia-50/50 to-white p-5 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <SlidersHorizontal className="h-4 w-4 text-fuchsia-600" />
+            <h3 className="text-xs font-bold tracking-wide text-fuchsia-950 uppercase">
+              Nạp xu Tik (cú pháp 2 dòng: Tik ↵ 10k)
+            </h3>
+          </div>
+          <span className="font-mono text-[11px] text-fuchsia-700">
+            Lệnh Zalo: @Bot rate tik 283.5 • @Bot rate tik chung 283.5
+          </span>
+        </div>
+
+        <div className="mt-3 grid grid-cols-1 gap-4 lg:grid-cols-12">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleSaveTikConfig();
+            }}
+            className="flex flex-col justify-between gap-2 lg:col-span-4"
+          >
+            <label className="text-[11px] font-semibold text-slate-600">
+              Rate Tik (đ / 1 xu — nhập 0 để tắt)
+            </label>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                inputMode="decimal"
+                value={tikRateInput}
+                onChange={(e) => setTikRateInput(e.target.value)}
+                placeholder="VD: 283.5 hoặc 277"
+                className="min-w-0 flex-1 rounded-xl border border-fuchsia-200 bg-white px-3 py-2 text-base font-bold text-slate-900 outline-none focus:border-fuchsia-500"
+              />
+              <button
+                type="submit"
+                disabled={savingTik}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-fuchsia-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-fuchsia-700 disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" />
+                Lưu
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              <code className="rounded bg-slate-100 px-1">Tik ↵ 10k</code>{" "}
+              {(summary.group.tikRate ?? 0) > 0
+                ? `= ${tikMode === "credit" ? "+" : "-"}${formatVnd(Math.round(10_000 * (summary.group.tikRate ?? 0)))}`
+                : "(đang tắt)"}
+            </p>
+          </form>
+
+          <div className="lg:col-span-8">
+            <label className="text-[11px] font-semibold text-slate-600">
+              Chế độ Nạp Tik áp dụng cho nhóm này
+            </label>
+            <div className="mt-1.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <button
+                type="button"
+                disabled={savingTik}
+                onClick={() => void handleSaveTikConfig("debit")}
+                className={`rounded-xl border p-3 text-left transition ${
+                  tikMode === "debit"
+                    ? "border-fuchsia-500 bg-fuchsia-50/80 ring-1 ring-fuchsia-500"
+                    : "border-slate-200 bg-white hover:border-slate-300"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-fuchsia-950">
+                    Nạp cho khách (-) • Mặc định CTV &amp; 🫘
+                  </span>
+                  {tikMode === "debit" && (
+                    <span className="rounded-full bg-fuchsia-600 px-2 py-0.5 text-[10px] font-bold text-white">
+                      Đang chọn
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 text-[11px] text-slate-600">
+                  Chỉ <strong>ADM</strong> nhắn <code>Tik ↵ 10k</code> mới tính{" "}
+                  <strong>nợ thêm (-)</strong> vào số dư khách.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                disabled={savingTik}
+                onClick={() => void handleSaveTikConfig("credit")}
+                className={`rounded-xl border p-3 text-left transition ${
+                  tikMode === "credit"
+                    ? "border-teal-500 bg-teal-50/80 ring-1 ring-teal-500"
+                    : "border-slate-200 bg-white hover:border-slate-300"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-teal-950">
+                    Nhập xu đầu mối (+) • Nhóm ✅ Nạp Tik
+                  </span>
+                  {tikMode === "credit" && (
+                    <span className="rounded-full bg-teal-600 px-2 py-0.5 text-[10px] font-bold text-white">
+                      Đang chọn
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 text-[11px] text-slate-600">
+                  Khách nhắn <code>Tik ↵ 10k</code> cộng <strong>Dư (+)</strong>. Khi{" "}
+                  <strong>ADM chuyển khoản</strong> sẽ tự trừ vào số dư.
+                </p>
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
 
       {/* Main Content: Quick Entry Form + Statement Table */}
