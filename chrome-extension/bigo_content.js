@@ -9,7 +9,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.16";
+  const SCRIPT_VERSION = "2.8.17";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -90,6 +90,7 @@
   let lastUnconfirmedSweepAtMs = 0;
   let officialReviewInFlight = false;
   let officialReviewAbort = false;
+  let detailRouteIdleSinceMs = 0;
   const UNCONFIRMED_SWEEP_INTERVAL_MS = 15 * 60_000;
   const IDLE_AFTER_BILL_MS = 60_000;
   const STALE_BEFORE_UNCONF_SWEEP_MS = 3 * 60_000;
@@ -1396,10 +1397,13 @@
   }
 
   function isDetailPageStillOfficialReview() {
-    const headerStatus = document.querySelector("header.order-list-detail-header-status")?.textContent || "";
+    const titleStatus =
+      document.querySelector(".withdraw-order-detail .title")?.textContent ||
+      document.querySelector("header.order-list-detail-header-status")?.textContent ||
+      "";
     const detailStatus = document.querySelector("article.order-info .detail.orange")?.textContent || "";
     return (
-      isPortalStatusOfficialReviewText(headerStatus) ||
+      isPortalStatusOfficialReviewText(titleStatus) ||
       isPortalStatusOfficialReviewText(detailStatus)
     );
   }
@@ -1449,10 +1453,16 @@
       } else {
         location.hash = "#/withdrawOrderList";
       }
-      const backOk = await waitForCondition(() => isOnWithdrawOrderListRoute(), 1500, 60);
+      const backOk = await waitForCondition(() => isOnWithdrawOrderListRoute(), 1200, 60);
       if (!backOk && !isOnWithdrawOrderListRoute()) {
         location.hash = "#/withdrawOrderList";
-        await waitForCondition(() => isOnWithdrawOrderListRoute(), 4000, 60);
+        const hashOk = await waitForCondition(() => isOnWithdrawOrderListRoute(), 2000, 60);
+        if (!hashOk && !isOnWithdrawOrderListRoute()) {
+          window.location.replace(
+            `${location.origin}${location.pathname}${location.search}#/withdrawOrderList`
+          );
+          return;
+        }
       }
     }
     if (isOnWithdrawOrderListRoute() && !shouldYield()) {
@@ -2076,6 +2086,21 @@
       }
       const autoFollowUpEnabled = hint?.autoFollowUpOfficialReview !== false;
       const includePrevMonth = Boolean(hint?.hasPrevMonthPending || new Date().getDate() <= 7);
+
+      // Watchdog: NEVER leave the bigo.tv tab stranded on a detail page (#/withdrawOrderListDetail/...)!
+      //  - If already confirmed ("Đã nhận đơn đặt"), return IMMEDIATELY to #/withdrawOrderList to welcome new bills.
+      //  - Otherwise, if sitting idle on a detail page >= 15s, return cleanly to #/withdrawOrderList.
+      if (isOnWithdrawOrderDetailRoute()) {
+        if (!detailRouteIdleSinceMs) detailRouteIdleSinceMs = Date.now();
+        const isClaimedView = Boolean(findAlreadyClaimedButton());
+        if (isClaimedView || Date.now() - detailRouteIdleSinceMs >= 15_000) {
+          detailRouteIdleSinceMs = 0;
+          await returnToWithdrawOrderList(() => orderQueue.length > 0 || verifyInFlight);
+          return;
+        }
+      } else {
+        detailRouteIdleSinceMs = 0;
+      }
 
       const postReload = await sendBg({ type: "CONSUME_BIGO_UNCONF_RELOAD" });
       if (postReload?.ok && postReload.pending) {
