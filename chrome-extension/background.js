@@ -859,7 +859,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
     }
     const lastMs = lastBigoUnconfReloadAtMs.get(tabId) || 0;
-    const cooldownMs = forced ? 30_000 : 10 * 60_000;
+    const cooldownMs = forced ? 30_000 : 8 * 60_000;
     if (now - lastMs < cooldownMs) {
       sendResponse({ ok: true, allowed: false });
       return false;

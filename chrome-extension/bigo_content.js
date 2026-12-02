@@ -9,7 +9,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.18";
+  const SCRIPT_VERSION = "2.8.19";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -91,14 +91,14 @@
   let officialReviewInFlight = false;
   let officialReviewAbort = false;
   let detailRouteIdleSinceMs = 0;
-  const UNCONFIRMED_SWEEP_INTERVAL_MS = 15 * 60_000;
+  const UNCONFIRMED_SWEEP_INTERVAL_MS = 10 * 60_000;
   const IDLE_AFTER_BILL_MS = 60_000;
   const STALE_BEFORE_UNCONF_SWEEP_MS = 3 * 60_000;
   const IDLE_BEFORE_FOLLOWUP_MS = 8_000;
   const IDLE_BEFORE_FOLLOWUP_RELOAD_MS = 45_000;
   const STALE_BEFORE_FOLLOWUP_RELOAD_MS = 2.5 * 60_000;
   const FOLLOWUP_COOLDOWN_MS = 60 * 60_000;
-  const UNPAID_CONFIRM_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
+  const UNPAID_CONFIRM_MAX_AGE_MS = 14 * 24 * 60 * 60_000;
   const DEFAULT_AUTO_FOLLOWUP_SINCE = "2026-12-02 20:36:00";
   let serverAutoFollowUpSinceStr = DEFAULT_AUTO_FOLLOWUP_SINCE;
   let serverClaimedFollowUpKeys = new Set(); // permanently claimed keys from SQLite (survives F5 & VPS reboots!)
@@ -2248,9 +2248,9 @@
         }
       }
 
-      // Phase 3a: Auto-confirm any "Chưa thanh toán" cards discovered in this month (including scrolled / previous month!)
+      // Phase 3a: Auto-confirm any "Chưa thanh toán" cards discovered in this month (3–5+ days back or previous month!)
       if (autoConfirmUnpaidEnabled && unpaidConfirmKeys.length > 0 && !shouldYield()) {
-        for (const targetKey of unpaidConfirmKeys.slice(0, 3)) {
+        for (const targetKey of unpaidConfirmKeys.slice(0, 12)) {
           if (shouldYield()) break;
           if (!isPortalOnMonth(targetYear, targetMonth)) {
             const okM = await switchPortalToMonth(targetYear, targetMonth, shouldYield);
@@ -2341,14 +2341,15 @@
       const curRes = await scanVisibleMonthAndDispatch({
         targetYear: curMonth.year,
         targetMonth: curMonth.month,
-        maxScrollSteps: 5,
-        maxCards: 60,
+        maxScrollSteps: 20,
+        maxCards: 200,
         cutoffMs: fourteenDaysAgoMs,
       });
       if (curRes?.aborted || shouldYield()) return;
 
-      // 2. Cross-month sweep: during first 7 days of new month OR whenever DB still tracks
-      //    any previous-month unconfirmed orders -> switch to previous month, scan & dispatch, then restore!
+      // 2. Cross-month sweep: during first 10 days of new month OR whenever DB still tracks
+      //    any previous-month unconfirmed orders -> switch to previous month, scan up to 150 cards (14d),
+      //    auto-confirm any "Chưa thanh toán" orders there & sync unconfirmed reminders, then restore current month!
       if (includePrevMonth && !shouldYield()) {
         const prevMonth = getPreviousCalendarMonth();
         const switchedPrev = await switchPortalToMonth(prevMonth.year, prevMonth.month, shouldYield);
@@ -2356,8 +2357,8 @@
           await scanVisibleMonthAndDispatch({
             targetYear: prevMonth.year,
             targetMonth: prevMonth.month,
-            maxScrollSteps: 4,
-            maxCards: 40,
+            maxScrollSteps: 15,
+            maxCards: 150,
             cutoffMs: fourteenDaysAgoMs,
           });
         }
@@ -2465,7 +2466,7 @@
       }
       const autoFollowUpEnabled = hint?.autoFollowUpOfficialReview !== false;
       const autoConfirmUnpaidEnabled = hint?.autoConfirmUnpaidOrder !== false;
-      const includePrevMonth = Boolean(hint?.hasPrevMonthPending || new Date().getDate() <= 7);
+      const includePrevMonth = Boolean(hint?.hasPrevMonthPending || new Date().getDate() <= 10);
 
       // Watchdog: NEVER leave the bigo.tv tab stranded on a detail page (#/withdrawOrderListDetail/...)!
       //  - If already confirmed ("Đã nhận đơn đặt"), return IMMEDIATELY to #/withdrawOrderList to welcome new bills.
@@ -2519,10 +2520,11 @@
         }
       }
 
-      // Priority 3: Periodic 15-min (or forced manual) unconfirmed reminder & cross-month sweep
+      // Priority 3: Periodic 10-min (or forced manual) deep sweep across current + previous month
+      // (catches 3–5+ days old "Chưa thanh toán" & "Hóa đơn chưa được xác nhận" orders, yields <50ms to withdrawal bills!)
       const forceNow = Boolean(hint?.hasForceRequests || hint?.manualScanRequested);
       const periodicDue = Boolean(
-        hint?.reminderEnabled &&
+        (hint?.reminderEnabled || autoConfirmUnpaidEnabled || autoFollowUpEnabled) &&
           Date.now() - lastUnconfirmedSweepAtMs >= UNCONFIRMED_SWEEP_INTERVAL_MS &&
           Date.now() - lastVerifyActivityMs >= IDLE_AFTER_BILL_MS
       );
