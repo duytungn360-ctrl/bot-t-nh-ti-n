@@ -1442,8 +1442,8 @@ export function createApiRouter(deps: {
         avatarUrl: z.string().nullable().optional(),
       });
       const schema = z.object({
-        unconfirmed: z.array(cardSchema).max(200),
-        completedKeys: z.array(z.string()).max(400).optional(),
+        unconfirmed: z.array(cardSchema).max(500),
+        completedKeys: z.array(z.string()).max(1000).optional(),
         fullScan: z.boolean().optional(),
         newestScannedTime: z.string().nullable().optional(),
         oldestScannedTime: z.string().nullable().optional(),

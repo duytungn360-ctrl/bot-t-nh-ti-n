@@ -1907,7 +1907,7 @@ export class BigoService {
       withinQuietHours: isWithinQuietHours(nowDate, cfg),
       hasForceRequests: Number(forceRow?.cnt ?? 0) > 0,
       manualScanRequested,
-      hasPrevMonthPending: nowDate.getDate() <= 10 || Number(prevPendingRow?.cnt ?? 0) > 0,
+      hasPrevMonthPending: nowDate.getDate() <= 15 || Number(prevPendingRow?.cnt ?? 0) > 0,
       lastSyncAt:
         this.lastUnconfirmedSyncAtMs > 0
           ? new Date(this.lastUnconfirmedSyncAtMs).toISOString()

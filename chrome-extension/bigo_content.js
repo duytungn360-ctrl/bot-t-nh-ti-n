@@ -9,7 +9,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.20";
+  const SCRIPT_VERSION = "2.8.21";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -98,7 +98,7 @@
   const IDLE_BEFORE_FOLLOWUP_RELOAD_MS = 45_000;
   const STALE_BEFORE_FOLLOWUP_RELOAD_MS = 2.5 * 60_000;
   const FOLLOWUP_COOLDOWN_MS = 60 * 60_000;
-  const UNPAID_CONFIRM_MAX_AGE_MS = 14 * 24 * 60 * 60_000;
+  const UNPAID_CONFIRM_MAX_AGE_MS = 45 * 24 * 60 * 60_000;
   const DEFAULT_AUTO_FOLLOWUP_SINCE = "2026-12-02 20:36:00";
   let serverAutoFollowUpSinceStr = DEFAULT_AUTO_FOLLOWUP_SINCE;
   let serverClaimedFollowUpKeys = new Set(); // permanently claimed keys from SQLite (survives F5 & VPS reboots!)
@@ -2234,6 +2234,7 @@
       if (cards.length === 0) return { scanned: 0 };
 
       let abortedEarly = false;
+      let stagnantSteps = 0;
       for (let step = 0; step < maxScrollSteps; step++) {
         if (shouldYield()) {
           abortedEarly = true;
@@ -2244,8 +2245,46 @@
         if (cards.length >= maxCards) break;
 
         const prevCount = cards.length;
-        await triggerWindowScrollBottom();
-        const waitEnd = Date.now() + 2600;
+        if (stagnantSteps === 1) {
+          // Recovery 1: Nudge up 450px to reset Vue's scroll-direction tracker, then glide cleanly into bottom
+          const curY = getCurrentScrollY();
+          scrollToPosition(Math.max(0, curY - 450));
+          dispatchScrollSignals();
+          if (!(await sleepInterruptible(160, shouldYield))) {
+            abortedEarly = true;
+            break;
+          }
+          const nearBottom = Math.max(0, computeTrueScrollBottom() - window.innerHeight - 140);
+          scrollToPosition(nearBottom);
+          if (!(await sleepInterruptible(70, shouldYield))) {
+            abortedEarly = true;
+            break;
+          }
+          await triggerWindowScrollBottom();
+        } else if (stagnantSteps === 2) {
+          // Recovery 2: If tab is hidden in background on VPS (Chrome throttles rAF/scroll!), briefly foreground it
+          if (document.hidden && tempPrevTabId === null) {
+            const actRes = await sendBg({ type: "ACTIVATE_BIGO_TAB_TEMP" });
+            if (actRes?.ok && actRes.activated && actRes.previousTabId) {
+              tempPrevTabId = actRes.previousTabId;
+              if (!(await sleepInterruptible(220, shouldYield))) {
+                abortedEarly = true;
+                break;
+              }
+            }
+          }
+          const curY = getCurrentScrollY();
+          scrollToPosition(Math.max(0, curY - 350));
+          if (!(await sleepInterruptible(120, shouldYield))) {
+            abortedEarly = true;
+            break;
+          }
+          await triggerWindowScrollBottom();
+        } else {
+          await triggerWindowScrollBottom();
+        }
+
+        const waitEnd = Date.now() + 2800;
         while (Date.now() < waitEnd) {
           if (shouldYield()) {
             abortedEarly = true;
@@ -2256,7 +2295,12 @@
         }
         if (abortedEarly) break;
         cards = parseWithdrawCards();
-        if (cards.length === prevCount) break;
+        if (cards.length > prevCount) {
+          stagnantSteps = 0;
+        } else {
+          stagnantSteps += 1;
+          if (stagnantSteps >= 3) break;
+        }
       }
 
       if (abortedEarly || shouldYield()) return { scanned: cards.length, aborted: true };
@@ -2290,8 +2334,8 @@
       const newestScannedTime = cards[0]?.orderTime || null;
       const oldestScannedTime = cards[cards.length - 1]?.orderTime || null;
       const syncRes = await callApi("/api/bigo/unconfirmed/sync", "POST", {
-        unconfirmed,
-        completedKeys,
+        unconfirmed: unconfirmed.slice(0, 500),
+        completedKeys: completedKeys.slice(0, 1000),
         fullScan: !abortedEarly,
         newestScannedTime,
         oldestScannedTime,
@@ -2453,9 +2497,9 @@
       }
 
       if (shouldYield()) return;
-      const fourteenDaysAgoMs = Date.now() - 14 * 24 * 60 * 60_000;
+      const curMonthStartMs = new Date(curMonth.year, curMonth.month - 1, 1, 0, 0, 0).getTime();
 
-      // 1. Scan CURRENT calendar month first
+      // 1. Scan ENTIRE CURRENT calendar month first (up to 350 cards, day 1 -> today!)
       if (!isPortalOnMonth(curMonth.year, curMonth.month)) {
         const okCur = await switchPortalToMonth(curMonth.year, curMonth.month, shouldYield);
         if (!okCur || shouldYield()) return;
@@ -2463,25 +2507,34 @@
       const curRes = await scanVisibleMonthAndDispatch({
         targetYear: curMonth.year,
         targetMonth: curMonth.month,
-        maxScrollSteps: 20,
-        maxCards: 200,
-        cutoffMs: fourteenDaysAgoMs,
+        maxScrollSteps: 35,
+        maxCards: 350,
+        cutoffMs: curMonthStartMs,
       });
       if (curRes?.aborted || shouldYield()) return;
 
-      // 2. Cross-month sweep: during first 10 days of new month OR whenever DB still tracks
-      //    any previous-month unconfirmed orders -> switch to previous month, scan up to 150 cards (14d),
-      //    auto-confirm any "Chưa thanh toán" orders there & sync unconfirmed reminders, then restore current month!
+      // 2. Cross-month sweep: during first 15 days of new month OR whenever DB still tracks
+      //    any previous-month unconfirmed orders -> switch to FULL previous month (day 1 -> end of month, up to 400 cards!)
+      //    so ZERO previous-month "Hóa đơn chưa được xác nhận", "Chưa thanh toán", or "Không nhận đơn đặt" orders are ever missed!
       if (includePrevMonth && !shouldYield()) {
+        // Briefly foreground hidden VPS tab before wheel picker transitions so BetterScroll never stalls
+        if (document.hidden && tempPrevTabId === null) {
+          const actRes = await sendBg({ type: "ACTIVATE_BIGO_TAB_TEMP" });
+          if (actRes?.ok && actRes.activated && actRes.previousTabId) {
+            tempPrevTabId = actRes.previousTabId;
+            if (!(await sleepInterruptible(200, shouldYield))) return;
+          }
+        }
         const prevMonth = getPreviousCalendarMonth();
+        const prevMonthStartMs = new Date(prevMonth.year, prevMonth.month - 1, 1, 0, 0, 0).getTime();
         const switchedPrev = await switchPortalToMonth(prevMonth.year, prevMonth.month, shouldYield);
         if (switchedPrev && !shouldYield()) {
           await scanVisibleMonthAndDispatch({
             targetYear: prevMonth.year,
             targetMonth: prevMonth.month,
-            maxScrollSteps: 15,
-            maxCards: 150,
-            cutoffMs: fourteenDaysAgoMs,
+            maxScrollSteps: 40,
+            maxCards: 400,
+            cutoffMs: prevMonthStartMs,
           });
         }
       }
@@ -2588,7 +2641,7 @@
       }
       const autoFollowUpEnabled = hint?.autoFollowUpOfficialReview !== false;
       const autoConfirmUnpaidEnabled = hint?.autoConfirmUnpaidOrder !== false;
-      const includePrevMonth = Boolean(hint?.hasPrevMonthPending || new Date().getDate() <= 10);
+      const includePrevMonth = Boolean(hint?.hasPrevMonthPending || new Date().getDate() <= 15);
 
       // Watchdog: NEVER leave the bigo.tv tab stranded on a detail page (#/withdrawOrderListDetail/...)!
       //  - If already confirmed ("Đã nhận đơn đặt"), return IMMEDIATELY to #/withdrawOrderList to welcome new bills.

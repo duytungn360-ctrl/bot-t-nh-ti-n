@@ -5717,8 +5717,8 @@ test("Bigo unconfirmed order auto-reminder: card crop + blank-frame fallback + m
       bigo.listUnconfirmedReminders().find((r) => r.bigoId === "IDOL_CTV_2")?.status,
       "tracking"
     );
-    // Even on Dec 15 (> day 7), getUnconfirmedScanHint still flags hasPrevMonthPending=true while Nov order is tracking!
-    assert.equal(bigo.getUnconfirmedScanHint(new Date(2026, 11, 15, 12, 0, 0)).hasPrevMonthPending, true);
+    // Even on Dec 18 (> day 15), getUnconfirmedScanHint still flags hasPrevMonthPending=true while Nov order is tracking!
+    assert.equal(bigo.getUnconfirmedScanHint(new Date(2026, 11, 18, 12, 0, 0)).hasPrevMonthPending, true);
     // Scanning December MUST NOT falsely close Nov 30's NOV_END_1!
     bigo.syncUnconfirmedSnapshot({
       unconfirmed: [portalCards[1], portalCards[3]],
@@ -5745,7 +5745,7 @@ test("Bigo unconfirmed order auto-reminder: card crop + blank-frame fallback + m
       bigo.listUnconfirmedReminders().find((r) => r.bigoId === "IDOL_CTV_2")?.status,
       "tracking"
     );
-    assert.equal(bigo.getUnconfirmedScanHint(new Date(2026, 11, 15, 12, 0, 0)).hasPrevMonthPending, false);
+    assert.equal(bigo.getUnconfirmedScanHint(new Date(2026, 11, 18, 12, 0, 0)).hasPrevMonthPending, false);
 
     // Owner Zalo commands: check + toggle OFF/ON
     const checkCmd = await processor.handleTextMessage({
