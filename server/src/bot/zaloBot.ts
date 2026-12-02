@@ -285,6 +285,7 @@ export class ZaloBotManager extends EventEmitter {
   private readonly inFlightOutboxIds = new Set<string>();
   private outboxRetryTimer: ReturnType<typeof setInterval> | null = null;
   private broadcastTimer: ReturnType<typeof setTimeout> | null = null;
+  private unconfirmedRemindTimer: ReturnType<typeof setTimeout> | null = null;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private intentionalDisconnect = false;
@@ -294,9 +295,11 @@ export class ZaloBotManager extends EventEmitter {
   private wsClosedSinceMs = 0;
   private lastHttpKeepaliveMs = 0;
   private broadcastStepRunning = false;
+  private unconfirmedRemindStepRunning = false;
   private pinnedStkSyncInFlight = false;
   private historyStkSyncInFlight = false;
   private lastBroadcastSentAtMs = 0;
+  private lastUnconfirmedRemindSentAtMs = 0;
   private friendsCache: {
     fetchedAt: number;
     items: Array<{ userId: string; displayName: string; zaloName: string; avatar: string }>;
@@ -312,6 +315,9 @@ export class ZaloBotManager extends EventEmitter {
   ) {
     super();
     fs.mkdirSync(path.dirname(sessionFilePath), { recursive: true });
+    this.bigo?.onUnconfirmedQueueReady(() => {
+      this.triggerUnconfirmedReminderWorker();
+    });
   }
 
   public hasSavedSession(): boolean {
@@ -675,6 +681,10 @@ export class ZaloBotManager extends EventEmitter {
       clearTimeout(this.broadcastTimer);
       this.broadcastTimer = null;
     }
+    if (this.unconfirmedRemindTimer) {
+      clearTimeout(this.unconfirmedRemindTimer);
+      this.unconfirmedRemindTimer = null;
+    }
 
     if (this.api) {
       try {
@@ -725,6 +735,10 @@ export class ZaloBotManager extends EventEmitter {
     if (this.broadcastTimer) {
       clearTimeout(this.broadcastTimer);
       this.broadcastTimer = null;
+    }
+    if (this.unconfirmedRemindTimer) {
+      clearTimeout(this.unconfirmedRemindTimer);
+      this.unconfirmedRemindTimer = null;
     }
 
     if (this.api) {
@@ -837,8 +851,9 @@ export class ZaloBotManager extends EventEmitter {
     }
     void this.flushPendingOutbox();
 
-    // Auto-resume any in-progress bean rate broadcast job cleanly after reconnect/restart!
+    // Auto-resume any in-progress bean rate broadcast job & unconfirmed reminder queue cleanly after reconnect/restart!
     this.triggerBeanRateBroadcastWorker();
+    this.triggerUnconfirmedReminderWorker();
 
     void this.syncGroups().catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
@@ -2047,6 +2062,127 @@ export class ZaloBotManager extends EventEmitter {
       this.emit("data_updated");
       // Schedule next pending group (if any remain) with random 10–30s delay!
       this.triggerBeanRateBroadcastWorker();
+    }
+  }
+
+  /**
+   * Low-priority staggered delivery worker for Bigo "Hóa đơn chưa được xác nhận" reminders:
+   *  - Yields immediately whenever high-priority withdrawal/KC replies are in-flight.
+   *  - Random 25–45s anti-spam gap between different Zalo groups.
+   *  - Sends the cropped card PNG image first (with self-echo protection!) + short text right underneath!
+   */
+  public triggerUnconfirmedReminderWorker(): void {
+    if (!this.bigo || !this.api) return;
+    if (this.unconfirmedRemindTimer || this.unconfirmedRemindStepRunning) return;
+
+    const next = this.bigo.getNextPendingUnconfirmedQueueItem();
+    if (!next) return;
+
+    const elapsedSinceLast = Date.now() - this.lastUnconfirmedRemindSentAtMs;
+    const randomGapMs = 25_000 + crypto.randomInt(0, 20_001);
+    const delayMs =
+      this.lastUnconfirmedRemindSentAtMs === 0
+        ? 3_000
+        : Math.max(2_000, randomGapMs - Math.max(0, elapsedSinceLast));
+
+    this.unconfirmedRemindTimer = setTimeout(() => {
+      this.unconfirmedRemindTimer = null;
+      void this.runSingleUnconfirmedReminderStep();
+    }, delayMs);
+  }
+
+  private async runSingleUnconfirmedReminderStep(): Promise<void> {
+    if (!this.bigo || !this.api || this.unconfirmedRemindStepRunning) return;
+    // Strict priority: if high-priority replies are currently sending, yield 5s without touching the queue!
+    if (this.inFlightOutboxIds.size > 0 || this.broadcastStepRunning) {
+      this.unconfirmedRemindTimer = setTimeout(() => {
+        this.unconfirmedRemindTimer = null;
+        void this.runSingleUnconfirmedReminderStep();
+      }, 5_000);
+      return;
+    }
+
+    this.unconfirmedRemindStepRunning = true;
+    try {
+      const item = this.bigo.getNextPendingUnconfirmedQueueItem();
+      if (!item) return;
+
+      const hasImage = Boolean(item.attachmentPath && fs.existsSync(item.attachmentPath));
+      const fingerprint = `${item.zaloGroupId}::${item.messageText.trim()}`;
+      this.sentTextHashes.set(fingerprint, Date.now() + 60_000);
+
+      try {
+        // 1. Send the cropped Bigo card image FIRST with self-echo guard so Bot never re-OCRs it!
+        if (hasImage && item.attachmentPath) {
+          const imgBuf = await fs.promises.readFile(item.attachmentPath);
+          const meta = await sharp(imgBuf).metadata();
+          const base = path.basename(item.attachmentPath).replace(/[^a-zA-Z0-9._-]/g, "");
+          const safeName = (
+            base.includes(".") ? base : `${base || "bigo-card"}.png`
+          ) as `${string}.${string}`;
+
+          const inFlightCount = this.pendingBotImageUploads.get(item.zaloGroupId) ?? 0;
+          this.pendingBotImageUploads.set(item.zaloGroupId, inFlightCount + 1);
+          try {
+            const imgRes = await this.api.sendMessage(
+              {
+                msg: "",
+                attachments: [
+                  {
+                    data: imgBuf,
+                    filename: safeName,
+                    metadata: {
+                      totalSize: imgBuf.length,
+                      width: meta.width ?? 880,
+                      height: meta.height ?? 290,
+                    },
+                  },
+                ],
+              },
+              item.zaloGroupId,
+              ThreadType.Group
+            );
+            this.lastSentAtByGroup.set(item.zaloGroupId, Date.now());
+            if (imgRes?.message?.msgId) {
+              this.sentMsgIds.set(String(imgRes.message.msgId), Date.now() + 120_000);
+            }
+            if (Array.isArray(imgRes?.attachment)) {
+              for (const att of imgRes.attachment) {
+                if (att?.msgId) {
+                  this.sentMsgIds.set(String(att.msgId), Date.now() + 120_000);
+                }
+              }
+            }
+          } finally {
+            const cur = (this.pendingBotImageUploads.get(item.zaloGroupId) ?? 1) - 1;
+            if (cur <= 0) this.pendingBotImageUploads.delete(item.zaloGroupId);
+            else this.pendingBotImageUploads.set(item.zaloGroupId, cur);
+          }
+          await sleep(450);
+        }
+
+        // 2. Send the short polite reminder right underneath the cropped card image!
+        const txtRes = await this.api.sendMessage(
+          item.messageText,
+          item.zaloGroupId,
+          ThreadType.Group
+        );
+        this.lastUnconfirmedRemindSentAtMs = Date.now();
+        this.lastSentAtByGroup.set(item.zaloGroupId, this.lastUnconfirmedRemindSentAtMs);
+        if (txtRes?.message?.msgId) {
+          this.sentMsgIds.set(String(txtRes.message.msgId), Date.now() + 120_000);
+        }
+
+        this.bigo.markUnconfirmedQueueItemSent(item.id);
+      } catch (err) {
+        this.lastUnconfirmedRemindSentAtMs = Date.now();
+        const errMsg = err instanceof Error ? err.message : String(err);
+        this.bigo.markUnconfirmedQueueItemFailed(item.id, errMsg);
+      }
+    } finally {
+      this.unconfirmedRemindStepRunning = false;
+      this.emit("data_updated");
+      this.triggerUnconfirmedReminderWorker();
     }
   }
 

@@ -68,6 +68,44 @@ export interface BeanRateBroadcastJob {
   failedItems?: Array<{ groupName: string; lastError: string | null }>;
 }
 
+export type BigoUnconfirmedReminderStatus = "tracking" | "completed" | "dismissed" | "maxed_out";
+
+export interface BigoUnconfirmedReminder {
+  portalOrderKey: string;
+  bigoOrderId: string | null;
+  groupId: string | null;
+  zaloGroupId: string | null;
+  groupName: string | null;
+  bigoId: string;
+  portalNickname: string | null;
+  beansAmount: number;
+  usdAmount: number;
+  orderTime: string | null;
+  avatarUrl: string | null;
+  portalStatus: string;
+  status: BigoUnconfirmedReminderStatus;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  reminderCount: number;
+  lastRemindedAt: string | null;
+  forceRemindRequestedAt: string | null;
+  lastImageUrl: string | null;
+  completedAt: string | null;
+  updatedAt: string;
+}
+
+export interface BigoUnconfirmedReminderConfig {
+  enabled: boolean;
+  firstDelayMinutes: number;
+  repeatIntervalMinutes: number;
+  maxReminders: number;
+  quietStartHour: number;
+  quietEndHour: number;
+  quietEndMinute: number;
+  messageText: string;
+  excludedGroupIds: string[];
+}
+
 export interface BigoDashboardData {
   orders: BigoWithdrawOrder[];
   diagnostics: {
@@ -84,6 +122,16 @@ export interface BigoDashboardData {
   defaultBeanRateTiers: BeanRateTier[];
   beanGroupsCount: number;
   latestBroadcast: BeanRateBroadcastJob | null;
+  unconfirmedReminders?: BigoUnconfirmedReminder[];
+  unconfirmedReminderConfig?: BigoUnconfirmedReminderConfig;
+  unconfirmedScanHint?: {
+    reminderEnabled: boolean;
+    withinQuietHours: boolean;
+    hasForceRequests: boolean;
+    manualScanRequested: boolean;
+    lastSyncAt: string | null;
+    pendingQueueCount: number;
+  };
 }
 
 export type BillDirection = "incoming" | "outgoing";

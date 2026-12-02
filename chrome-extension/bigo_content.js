@@ -7,7 +7,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.11";
+  const SCRIPT_VERSION = "2.8.12";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -82,6 +82,12 @@
   let statusText = "Đang kết nối ZaloKC Bot (Rút đậu Bigo)...";
   let statusTone = "neutral";
   let verifyInFlight = false;
+  let lastVerifyActivityMs = 0;
+  let unconfirmedSweepInFlight = false;
+  let unconfirmedSweepAbort = false;
+  let lastUnconfirmedSweepAtMs = 0;
+  const UNCONFIRMED_SWEEP_INTERVAL_MS = 15 * 60_000;
+  const IDLE_AFTER_BILL_MS = 60_000;
   const orderQueue = [];
   const handledOrderIds = new Map(); // orderId -> addedAtMs (auto-recovers if stuck >3m!)
 
@@ -175,6 +181,48 @@
 
   // ==================== READ-ONLY CARD PARSER (#/withdrawOrderList) ====================
 
+  function buildPortalOrderKey(card) {
+    const cleanId = String(card.bigoId || "").trim().toLowerCase().replace(/\s+/g, "");
+    const cleanUsd = Number(card.usdAmount || 0).toFixed(2);
+    const cleanTime = String(card.orderTime || "").trim().replace(/\s+/g, " ");
+    if (cleanTime) return `${cleanId}|${cleanUsd}|${cleanTime}`;
+    return `${cleanId}|${cleanUsd}|beans:${Math.round(Number(card.beansAmount || 0))}`;
+  }
+
+  function normalizeStatusText(raw) {
+    return String(raw || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/Đ/g, "D")
+      .replace(/đ/g, "d")
+      .toLowerCase();
+  }
+
+  function isPortalStatusUnconfirmedText(raw) {
+    const norm = normalizeStatusText(raw);
+    return (
+      norm.includes("hoa don chua duoc xac nhan") ||
+      norm.includes("chua duoc xac nhan") ||
+      norm.includes("bill not confirmed") ||
+      norm.includes("invoice not confirmed") ||
+      norm.includes("unconfirmed")
+    );
+  }
+
+  function isPortalStatusCompletedText(raw) {
+    const norm = normalizeStatusText(raw);
+    if (!norm || norm.includes("huy") || norm.includes("khong nhan") || norm.includes("tu choi")) {
+      return false;
+    }
+    return (
+      norm.includes("hoan thanh") ||
+      norm.includes("hoan tat") ||
+      norm.includes("da xac nhan") ||
+      norm.includes("completed") ||
+      norm.includes("confirmed")
+    );
+  }
+
   function parseWithdrawCards() {
     const items = Array.from(
       document.querySelectorAll("section#reseller_router_view ul.order-list > li, ul.order-list > li")
@@ -187,6 +235,7 @@
       const nameEl = li.querySelector(".details.line-1 .name-row p.name");
       const timeEl = li.querySelector(".footer-box span.time");
       const statusEl = li.querySelector(".footer-box a.action-btn");
+      const imgEl = li.querySelector("img");
 
       const rawIdText = (idEl?.textContent || "").trim();
       const bigoId = rawIdText.replace(/^bigo\s*id\s*/i, "").trim();
@@ -195,9 +244,10 @@
       const nickname = (nameEl?.textContent || "").replace(/\s+/g, " ").trim();
       const orderTime = (timeEl?.textContent || "").replace(/\s+/g, " ").trim();
       const portalStatus = (statusEl?.textContent || "").replace(/\s+/g, " ").trim();
+      const avatarUrl = (imgEl?.currentSrc || imgEl?.src || "").trim();
 
       if (!bigoId || usdAmount <= 0) continue;
-      out.push({
+      const card = {
         cardEl: li,
         bigoId,
         bigoIdNorm: normalizeId(bigoId),
@@ -206,7 +256,10 @@
         nickname,
         orderTime,
         portalStatus,
-      });
+        avatarUrl,
+      };
+      card.portalOrderKey = buildPortalOrderKey(card);
+      out.push(card);
     }
     return out;
   }
@@ -843,6 +896,12 @@
   async function drainQueue() {
     if (verifyInFlight) return;
     verifyInFlight = true;
+    lastVerifyActivityMs = Date.now();
+    // Preempt any running low-priority unconfirmed reminder sweep IMMEDIATELY!
+    if (unconfirmedSweepInFlight) {
+      unconfirmedSweepAbort = true;
+      await waitForCondition(() => !unconfirmedSweepInFlight, 600, 20);
+    }
     collapsed = false;
     render();
 
@@ -932,11 +991,184 @@
       }
     } finally {
       verifyInFlight = false;
+      lastVerifyActivityMs = Date.now();
+    }
+  }
+
+  /**
+   * Low-priority, strictly preemptive background sweep for "Hóa đơn chưa được xác nhận" cards:
+   *  - NEVER runs while withdrawal bills are verifying/queued or within 60s of recent withdrawal activity.
+   *  - Yields & exits in < 50ms the instant ANY new withdrawal bill enters `orderQueue`.
+   *  - Phase 1: Lightweight metadata scan -> server computes ONLY the exact `dueKeys`.
+   *  - Phase 2: Captures cropped screenshots ONLY for `dueKeys` (0 tab switches when nothing is due!).
+   */
+  async function sleepInterruptible(ms, shouldAbort) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      if (shouldAbort()) return false;
+      await sleep(Math.min(40, end - Date.now()));
+    }
+    return !shouldAbort();
+  }
+
+  async function runUnconfirmedBackgroundSweep({ forced = false } = {}) {
+    if (unconfirmedSweepInFlight || verifyInFlight || orderQueue.length > 0) return;
+    if (location.hash.toLowerCase().includes("#/login")) return;
+    if (!location.hash.includes("withdrawOrderList")) return;
+    if (!forced && Date.now() - lastVerifyActivityMs < IDLE_AFTER_BILL_MS) return;
+
+    unconfirmedSweepInFlight = true;
+    unconfirmedSweepAbort = false;
+    const shouldYield = () => unconfirmedSweepAbort || orderQueue.length > 0 || verifyInFlight;
+
+    let tempPrevTabId = null;
+    try {
+      // Phase 1: Lightweight read-only scan of up to ~60 recent cards (or 7 days), strictly yielding to bills!
+      const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60_000;
+      let cards = parseWithdrawCards();
+      if (cards.length === 0) return;
+
+      let abortedEarly = false;
+      for (let step = 0; step < 5; step++) {
+        if (shouldYield()) {
+          abortedEarly = true;
+          break;
+        }
+        const oldestMs = parsePortalDateMs(cards[cards.length - 1]?.orderTime);
+        if (oldestMs !== null && oldestMs < sevenDaysAgoMs) break;
+        if (cards.length >= 60) break;
+
+        const prevCount = cards.length;
+        await triggerWindowScrollBottom();
+        const waitEnd = Date.now() + 2600;
+        while (Date.now() < waitEnd) {
+          if (shouldYield()) {
+            abortedEarly = true;
+            break;
+          }
+          if (parseWithdrawCards().length > prevCount) break;
+          await sleep(50);
+        }
+        if (abortedEarly) break;
+        cards = parseWithdrawCards();
+        if (cards.length === prevCount) break;
+      }
+
+      if (abortedEarly || shouldYield()) return;
+
+      const unconfirmed = [];
+      const completedKeys = [];
+      for (const c of cards) {
+        if (isPortalStatusUnconfirmedText(c.portalStatus)) {
+          unconfirmed.push({
+            bigoId: c.bigoId,
+            beansAmount: c.beansAmount,
+            usdAmount: c.usdAmount,
+            orderTime: c.orderTime,
+            portalStatus: c.portalStatus,
+            portalNickname: c.nickname,
+            avatarUrl: c.avatarUrl || null,
+          });
+        } else if (isPortalStatusCompletedText(c.portalStatus)) {
+          completedKeys.push(c.portalOrderKey);
+        }
+      }
+
+      const oldestScannedTime = cards[cards.length - 1]?.orderTime || null;
+      const syncRes = await callApi("/api/bigo/unconfirmed/sync", "POST", {
+        unconfirmed,
+        completedKeys,
+        fullScan: !abortedEarly,
+        oldestScannedTime,
+      });
+      if (!syncRes.ok || shouldYield()) return;
+
+      lastUnconfirmedSweepAtMs = Date.now();
+      const dueKeys = Array.isArray(syncRes.data?.dueKeys) ? syncRes.data.dueKeys : [];
+      if (dueKeys.length === 0) return;
+
+      // Phase 2: Targeted card screenshot capture ONLY for orders actually due for reminder!
+      const liveCards = parseWithdrawCards();
+      const byKey = new Map(liveCards.map((c) => [c.portalOrderKey, c]));
+      const targets = dueKeys
+        .map((k) => byKey.get(k))
+        .filter(Boolean)
+        .slice(0, 12);
+
+      if (targets.length === 0 || shouldYield()) return;
+
+      // Briefly foreground bigo.tv tab ONCE for the whole capture batch (restored in finally!)
+      if (document.hidden) {
+        const actRes = await sendBg({ type: "ACTIVATE_BIGO_TAB_TEMP" });
+        if (actRes?.ok && actRes.activated && actRes.previousTabId) {
+          tempPrevTabId = actRes.previousTabId;
+          if (!(await sleepInterruptible(200, shouldYield))) return;
+        }
+      }
+
+      const captures = [];
+      host.style.display = "none";
+      try {
+        for (const target of targets) {
+          if (shouldYield()) break;
+          try {
+            target.cardEl.scrollIntoView({ behavior: "instant", block: "center" });
+          } catch {
+            target.cardEl.scrollIntoView(true);
+          }
+          if (!(await sleepInterruptible(140, shouldYield))) break;
+
+          const rect = target.cardEl.getBoundingClientRect();
+          const dpr = window.devicePixelRatio || 1;
+          const capRes = await sendBg({ type: "CAPTURE_VISIBLE_BIGO_TAB" });
+          if (shouldYield()) break;
+
+          captures.push({
+            portalOrderKey: target.portalOrderKey,
+            screenshotBase64: capRes?.ok && capRes.dataUrl ? capRes.dataUrl : null,
+            cropRect: {
+              x: Math.round(rect.left),
+              y: Math.round(rect.top),
+              width: Math.round(rect.width),
+              height: Math.round(rect.height),
+              dpr,
+            },
+          });
+        }
+      } finally {
+        host.style.display = "";
+      }
+
+      if (captures.length > 0 && !shouldYield()) {
+        const dispRes = await callApi("/api/bigo/unconfirmed/dispatch", "POST", { captures });
+        if (dispRes.ok && dispRes.data?.queuedGroupsCount > 0) {
+          setStatus(
+            `🔔 Đã cắt ảnh nhắc ${dispRes.data.queuedOrdersCount} đơn chưa xác nhận (${dispRes.data.queuedGroupsCount} nhóm Zalo)!`,
+            "ok"
+          );
+        }
+      }
+    } catch {
+      // Never disturb withdrawal verification on any background sweep error!
+    } finally {
+      host.style.display = "";
+      if (tempPrevTabId !== null) {
+        await sendBg({ type: "RESTORE_PREVIOUS_TAB", tabId: tempPrevTabId });
+      }
+      if (!shouldYield() && orderQueue.length === 0) {
+        scrollToPosition(0);
+      }
+      unconfirmedSweepInFlight = false;
     }
   }
 
   function enqueueOrder(order) {
     if (!order || !order.id) return;
+    lastVerifyActivityMs = Date.now();
+    // Immediately abort any running low-priority unconfirmed sweep so withdrawal bills NEVER wait!
+    if (unconfirmedSweepInFlight) {
+      unconfirmedSweepAbort = true;
+    }
     const prevAddedAt = handledOrderIds.get(order.id);
     if (prevAddedAt) {
       // 24/7 Watchdog: if an order was marked handled > 3 minutes ago, queue is idle, AND server STILL
@@ -984,6 +1216,20 @@
     const list = Array.isArray(res.data?.orders) ? res.data.orders : [];
     for (const o of list) {
       if (o.status === "verifying") enqueueOrder(o);
+    }
+
+    // Secondary low-priority task: ONLY when ZERO withdrawal bills are verifying/queued!
+    if (list.length === 0 && !verifyInFlight && orderQueue.length === 0 && !unconfirmedSweepInFlight) {
+      const hint = res.data?.unconfirmedScanHint;
+      const forceNow = Boolean(hint?.hasForceRequests || hint?.manualScanRequested);
+      const periodicDue = Boolean(
+        hint?.reminderEnabled &&
+          Date.now() - lastUnconfirmedSweepAtMs >= UNCONFIRMED_SWEEP_INTERVAL_MS &&
+          Date.now() - lastVerifyActivityMs >= IDLE_AFTER_BILL_MS
+      );
+      if (forceNow || periodicDue) {
+        void runUnconfirmedBackgroundSweep({ forced: forceNow });
+      }
     }
   }
 

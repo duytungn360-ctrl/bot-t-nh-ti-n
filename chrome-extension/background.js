@@ -830,6 +830,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  if (message.type === "CAPTURE_VISIBLE_BIGO_TAB") {
+    const tab = sender?.tab;
+    const url = String(tab?.url || "");
+    if (!tab?.id || !url.startsWith("https://www.bigo.tv/static-fed/reseller/")) {
+      sendResponse({ ok: false, error: "Chỉ hỗ trợ chụp trên tab bigo.tv/static-fed/reseller" });
+      return false;
+    }
+    chrome.tabs
+      .captureVisibleTab(tab.windowId, { format: "png" })
+      .then((dataUrl) => sendResponse({ ok: true, dataUrl }))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
   if (message.type === "BRIDGE_API") {
     callLocalApi(message.path, message.method || "GET", message.body ?? null, message.token ?? null)
       .then((data) => sendResponse({ ok: true, data }))

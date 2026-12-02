@@ -288,6 +288,48 @@ export class AppDatabase {
         FOREIGN KEY (job_id) REFERENCES bean_rate_broadcast_jobs(id) ON DELETE CASCADE
       );
       CREATE INDEX IF NOT EXISTS idx_bean_broadcast_items_job ON bean_rate_broadcast_items(job_id, status, created_at ASC);
+
+      CREATE TABLE IF NOT EXISTS bigo_unconfirmed_reminders (
+        portal_order_key TEXT PRIMARY KEY,
+        bigo_order_id TEXT,
+        group_id TEXT,
+        zalo_group_id TEXT,
+        group_name TEXT,
+        bigo_id TEXT NOT NULL,
+        portal_nickname TEXT,
+        beans_amount INTEGER NOT NULL DEFAULT 0,
+        usd_amount REAL NOT NULL DEFAULT 0,
+        order_time TEXT,
+        avatar_url TEXT,
+        portal_status TEXT NOT NULL DEFAULT 'Hóa đơn chưa được xác nhận',
+        status TEXT NOT NULL DEFAULT 'tracking',
+        first_seen_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL,
+        reminder_count INTEGER NOT NULL DEFAULT 0,
+        last_reminded_at TEXT,
+        force_remind_requested_at TEXT,
+        last_image_path TEXT,
+        completed_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_bigo_unconf_status ON bigo_unconfirmed_reminders(status, last_seen_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_bigo_unconf_group ON bigo_unconfirmed_reminders(group_id, status);
+
+      CREATE TABLE IF NOT EXISTS bigo_unconfirmed_queue (
+        id TEXT PRIMARY KEY,
+        group_id TEXT NOT NULL,
+        zalo_group_id TEXT NOT NULL,
+        group_name TEXT NOT NULL,
+        portal_order_keys_json TEXT NOT NULL,
+        message_text TEXT NOT NULL,
+        attachment_path TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        sent_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_bigo_unconf_queue_status ON bigo_unconfirmed_queue(status, created_at ASC);
     `);
 
     // Safe forward migration for existing DB files

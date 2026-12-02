@@ -15,6 +15,11 @@ import { AppDatabase } from "../src/db/database.js";
 import { matchOwnerBankAccount } from "../src/services/bankMatcher.js";
 import { parseBeanRateTiersMessage, resolveBeanRateForUsd } from "../src/services/beanRate.js";
 import { BcmsService } from "../src/services/bcmsService.js";
+import {
+  composeAndSaveBigoReminderPng,
+  cropBigoCardFromScreenshot,
+  renderBigoUnconfirmedCardPng,
+} from "../src/services/bigoCardImage.js";
 import { BigoService } from "../src/services/bigoService.js";
 import {
   parseCtvCommand,
@@ -5420,6 +5425,292 @@ test("Nạp xu Tik: strict 2-line Tik\\n10k syntax, CTV/🫘 debit mode (-), ✅
     });
     assert.ok(admPay2.replyText?.includes("ADMIN CK: -770,000 đ"));
     assert.equal(ledger.getCurrentBalance(tikImportGroup.id), 0);
+  } finally {
+    db.close();
+    fs.rmSync(tempUploads, { recursive: true, force: true });
+  }
+});
+
+test("Bigo unconfirmed order auto-reminder: card crop + blank-frame fallback + multi-card stitch + quiet hours + grace/repeat/auto-stop", async () => {
+  const db = new AppDatabase(":memory:");
+  const config = new ConfigService(db);
+  const ledger = new LedgerService(db);
+  const bcms = new BcmsService(db, ledger, config);
+  const bigo = new BigoService(db, ledger, config);
+  const parser = new GeminiBillParser(config);
+  const tempUploads = fs.mkdtempSync(path.join(os.tmpdir(), "zalo-bigo-unconf-test-"));
+
+  try {
+    const processor = new MessageProcessor(ledger, config, parser, tempUploads, bcms, bigo);
+    ledger.upsertAdmin({ zaloUserId: "u-tung", displayName: "Nguyễn Duy Tùng", role: "owner" });
+
+    // 1. Default reminder config matches exact requested message & safe defaults
+    const defCfg = config.getBigoUnconfirmedReminderConfig();
+    assert.equal(defCfg.enabled, true);
+    assert.equal(defCfg.firstDelayMinutes, 120);
+    assert.equal(defCfg.repeatIntervalMinutes, 360);
+    assert.equal(defCfg.maxReminders, 3);
+    assert.equal(
+      defCfg.messageText,
+      "Đơn này về rồi bấm XÁC NHẬN ĐƠN giúp em nhé. Em cảm ơn ạ! 🙏"
+    );
+
+    // 2. Fallback card renderer + cropper blank-frame detection + vertical 2-card stitch!
+    const fallbackCard1 = await renderBigoUnconfirmedCardPng({
+      bigoId: "983842816",
+      nickname: "Vy Hua",
+      beansAmount: 5460,
+      usdAmount: 26,
+      orderTime: "2026-12-02 18:32:08",
+      portalStatus: "Hóa đơn chưa được xác nhận",
+    });
+    assert.equal(fallbackCard1[0], 0x89);
+    assert.equal(fallbackCard1[1], 0x50);
+
+    // Cropping a real colorful card succeeds
+    const croppedOk = await cropBigoCardFromScreenshot({
+      screenshotBase64: `data:image/png;base64,${fallbackCard1.toString("base64")}`,
+      cropRect: { x: 10, y: 10, width: 840, height: 260, dpr: 1 },
+    });
+    assert.ok(croppedOk && croppedOk.length > 500);
+
+    // Cropping a solid-black minimized Chrome frame returns null (so fallback triggers!)
+    const sharpMod = (await import("sharp")).default;
+    const blackPng = await sharpMod({
+      create: { width: 800, height: 600, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+    const croppedBlank = await cropBigoCardFromScreenshot({
+      screenshotBase64: blackPng.toString("base64"),
+      cropRect: { x: 20, y: 20, width: 400, height: 180, dpr: 1 },
+    });
+    assert.equal(croppedBlank, null);
+
+    // Vertical stitch of 2 cards produces ONE taller PNG under uploads/bigo-reminders/
+    const stacked = await composeAndSaveBigoReminderPng([fallbackCard1, fallbackCard1], tempUploads);
+    assert.equal(fs.existsSync(stacked.filePath), true);
+    assert.ok(stacked.relativeUrl.startsWith("/uploads/bigo-reminders/remind-"));
+    const stackedMeta = await sharpMod(stacked.filePath).metadata();
+    assert.ok((stackedMeta.height ?? 0) > 550);
+
+    // 3. Seed approved withdrawal orders in a CTV group (2 idols) and a 🫘 group (1 idol)
+    config.setDefaultBeanRateTiers([
+      { minUsd: 0, maxUsd: null, minInclusive: true, maxInclusive: true, rateVnd: 25_000 },
+    ]);
+    const ctvGroup = ledger.upsertGroup({
+      zaloGroupId: "900001",
+      name: "CTV Huyền My 💎",
+      isActive: true,
+    });
+    const beanGroup = ledger.upsertGroup({
+      zaloGroupId: "900002",
+      name: "🫘Vy_rút đậu",
+      isActive: true,
+    });
+
+    const mkApproved = (group: typeof ctvGroup, bigoId: string, usd: number, orderTime: string, hash: string) => {
+      const o = bigo.createOrderFromBill({
+        group,
+        senderZaloId: "u-idol",
+        senderName: "Idol",
+        parsedAI: {
+          documentType: "bigo_bean_withdraw",
+          isTransferBill: false,
+          transferStatus: "unknown",
+          amount: null,
+          currency: "USD",
+          bankName: null,
+          senderName: null,
+          senderAccount: null,
+          receiverName: null,
+          receiverAccount: null,
+          receiverBank: null,
+          transactionCode: null,
+          transferTime: orderTime,
+          memo: null,
+          bigoId,
+          beansAmount: Math.round(usd * 210),
+          usdAmount: usd,
+          bigoResellerName: "HỒ LY",
+          bigoOrderStatus: "under_review",
+          confidence: 0.98,
+          reasoning: "Bigo withdraw",
+        },
+        imagePath: null,
+        imageHash: hash,
+      });
+      bigo.submitVerificationResult(o.id, {
+        verified: true,
+        bigoId,
+        beansAmount: Math.round(usd * 210),
+        usdAmount: usd,
+        orderTime,
+        portalStatus: "Chưa thanh toán",
+      });
+      return o;
+    };
+
+    mkApproved(ctvGroup, "IDOL_CTV_1", 44, "2026-12-02 10:00:00", "h-ctv-1");
+    mkApproved(ctvGroup, "IDOL_CTV_2", 64, "2026-12-02 10:05:00", "h-ctv-2");
+    mkApproved(beanGroup, "983842816", 26, "2026-12-02 10:10:00", "h-bean-1");
+
+    const portalCards = [
+      {
+        bigoId: "IDOL_CTV_1",
+        beansAmount: 9240,
+        usdAmount: 44,
+        orderTime: "2026-12-02 10:00:00",
+        portalStatus: "Hóa đơn chưa được xác nhận",
+        portalNickname: "Hoa Mi",
+      },
+      {
+        bigoId: "IDOL_CTV_2",
+        beansAmount: 13440,
+        usdAmount: 64,
+        orderTime: "2026-12-02 10:05:00",
+        portalStatus: "Hóa đơn chưa được xác nhận",
+        portalNickname: "Bunny",
+      },
+      {
+        bigoId: "983842816",
+        beansAmount: 5460,
+        usdAmount: 26,
+        orderTime: "2026-12-02 10:10:00",
+        portalStatus: "Hóa đơn chưa được xác nhận",
+        portalNickname: "Vy Hua",
+      },
+      {
+        // Unmatched order (never sent into Zalo) -> tracked for Dashboard, NEVER due for group reminder!
+        bigoId: "UNKNOWN_999",
+        beansAmount: 2100,
+        usdAmount: 10,
+        orderTime: "2026-12-02 10:15:00",
+        portalStatus: "Hóa đơn chưa được xác nhận",
+        portalNickname: "Stranger",
+      },
+    ];
+
+    // T0 = 14:00 local: first seen -> within 2h grace period -> dueKeys MUST be empty!
+    const t0 = new Date(2026, 11, 2, 14, 0, 0);
+    const sync0 = bigo.syncUnconfirmedSnapshot({ unconfirmed: portalCards, fullScan: true, now: t0 });
+    assert.equal(sync0.trackedCount, 4);
+    assert.deepEqual(sync0.dueKeys, []);
+
+    // Nighttime 02:30 (even > 12h after first seen!) -> outside 09:00–22:30 quiet hours -> dueKeys MUST be empty!
+    const tNight = new Date(2026, 11, 3, 2, 30, 0);
+    const syncNight = bigo.syncUnconfirmedSnapshot({
+      unconfirmed: portalCards,
+      fullScan: true,
+      now: tNight,
+    });
+    assert.equal(syncNight.withinQuietHours, false);
+    assert.deepEqual(syncNight.dueKeys, []);
+
+    // T1 = 16:05 local (2h05m after T0, daytime) -> ONLY the 3 matched CTV/🫘 orders are due (UNKNOWN_999 excluded!)
+    const t1 = new Date(2026, 11, 2, 16, 5, 0);
+    const sync1 = bigo.syncUnconfirmedSnapshot({ unconfirmed: portalCards, fullScan: true, now: t1 });
+    assert.equal(sync1.withinQuietHours, true);
+    assert.equal(sync1.dueKeys.length, 3);
+    assert.equal(sync1.dueKeys.some((k) => k.includes("unknown_999")), false);
+
+    // Phase 2 dispatch: groups 2 CTV cards into ONE stitched image + 1 🫘 card into ONE image!
+    const dispatched = await bigo.dispatchCapturedUnconfirmedReminders({
+      uploadsDir: tempUploads,
+      captures: sync1.dueKeys.map((k) => ({
+        portalOrderKey: k,
+        screenshotBase64: null, // forces clean fallback card rendering
+        cropRect: null,
+      })),
+    });
+    assert.equal(dispatched.queuedGroupsCount, 2);
+    assert.equal(dispatched.queuedOrdersCount, 3);
+
+    // Deliver both queued items & verify reminderCount increments to 1
+    const q1 = bigo.getNextPendingUnconfirmedQueueItem();
+    assert.ok(q1);
+    assert.equal(q1.messageText, "Đơn này về rồi bấm XÁC NHẬN ĐƠN giúp em nhé. Em cảm ơn ạ! 🙏");
+    assert.ok(q1.attachmentPath && fs.existsSync(q1.attachmentPath));
+    bigo.markUnconfirmedQueueItemSent(q1.id);
+
+    const q2 = bigo.getNextPendingUnconfirmedQueueItem();
+    assert.ok(q2);
+    bigo.markUnconfirmedQueueItemSent(q2.id);
+    assert.equal(bigo.getNextPendingUnconfirmedQueueItem(), null);
+
+    // 1 hour after Reminder #1 -> still inside 6h repeat interval -> dueKeys empty!
+    const tTooSoon = new Date(Date.now() + 60 * 60_000);
+    const syncTooSoon = bigo.syncUnconfirmedSnapshot({
+      unconfirmed: portalCards,
+      fullScan: true,
+      now: tTooSoon,
+    });
+    assert.deepEqual(syncTooSoon.dueKeys, []);
+
+    // Synergy: Idol sends 2nd confirmation bill in 🫘 group -> IMMEDIATELY stops reminders for 983842816!
+    const confirmBill = await processor.handleImageMessage({
+      group: beanGroup,
+      senderZaloId: "u-idol",
+      senderName: "Vy",
+      imageBuffer: Buffer.from("img-vy-confirm-2nd"),
+      preParsed: {
+        documentType: "bigo_bean_withdraw",
+        isTransferBill: false,
+        transferStatus: "unknown",
+        amount: null,
+        currency: "USD",
+        bankName: null,
+        senderName: null,
+        senderAccount: null,
+        receiverName: null,
+        receiverAccount: null,
+        receiverBank: null,
+        transactionCode: null,
+        transferTime: "2026-12-02 10:10:00",
+        memo: null,
+        bigoId: "983842816",
+        beansAmount: 5460,
+        usdAmount: 26,
+        bigoResellerName: "HỒ LY",
+        bigoOrderStatus: "completed",
+        confidence: 0.99,
+        reasoning: "Confirmation screenshot",
+      },
+    });
+    assert.equal(confirmBill.replyText, "Cảm ơn đã xác nhận đơn!");
+    const beanRemAfterConfirm = bigo
+      .listUnconfirmedReminders()
+      .find((r) => r.bigoId === "983842816");
+    assert.equal(beanRemAfterConfirm?.status, "completed");
+
+    // Portal confirms IDOL_CTV_1 ("Đơn hàng đã hoàn tất") -> transitions to completed immediately!
+    const syncDone = bigo.syncUnconfirmedSnapshot({
+      unconfirmed: [portalCards[1], portalCards[3]],
+      completedKeys: ["idol_ctv_1|44.00|2026-12-02 10:00:00"],
+      fullScan: true,
+    });
+    assert.ok(syncDone.completedCount >= 1);
+    assert.equal(
+      bigo.listUnconfirmedReminders().find((r) => r.bigoId === "IDOL_CTV_1")?.status,
+      "completed"
+    );
+
+    // Owner Zalo commands: check + toggle OFF/ON
+    const checkCmd = await processor.handleTextMessage({
+      group: ctvGroup,
+      senderZaloId: "u-tung",
+      senderName: "Nguyễn Duy Tùng",
+      text: "@Bot check chưa xác nhận",
+    });
+    assert.ok(checkCmd.replyText?.includes("IDOL_CTV_2"));
+    const offCmd = await processor.handleTextMessage({
+      group: ctvGroup,
+      senderZaloId: "u-tung",
+      senderName: "Nguyễn Duy Tùng",
+      text: "@Bot tắt nhắc xác nhận",
+    });
+    assert.ok(offCmd.replyText?.includes("TẮT"));
+    assert.equal(config.getBigoUnconfirmedReminderConfig().enabled, false);
   } finally {
     db.close();
     fs.rmSync(tempUploads, { recursive: true, force: true });

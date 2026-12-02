@@ -386,6 +386,36 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ status }),
     }),
+  updateBigoUnconfirmedConfig: (body: {
+    enabled?: boolean;
+    firstDelayMinutes?: number;
+    repeatIntervalMinutes?: number;
+    maxReminders?: number;
+    quietStartHour?: number;
+    quietEndHour?: number;
+    quietEndMinute?: number;
+    messageText?: string;
+    excludedGroupIds?: string[];
+  }) =>
+    request<{ config: import("./types").BigoUnconfirmedReminderConfig }>("/api/bigo/unconfirmed/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  scanBigoUnconfirmedNow: () =>
+    request<{ ok: boolean }>("/api/bigo/unconfirmed/scan-now", { method: "POST" }),
+  remindBigoUnconfirmedNow: (portalOrderKey: string) =>
+    request("/api/bigo/unconfirmed/remind-now", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ portalOrderKey }),
+    }),
+  dismissBigoUnconfirmed: (portalOrderKey: string) =>
+    request("/api/bigo/unconfirmed/dismiss", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ portalOrderKey }),
+    }),
   startBigoRateBroadcast: (rawText: string, syncGroupsFirst = true) =>
     request<{ updatedGroupsCount: number }>("/api/bigo/broadcast-rate", {
       method: "POST",

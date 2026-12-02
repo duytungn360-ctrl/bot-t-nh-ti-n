@@ -780,6 +780,8 @@ export class MessageProcessor {
       cmd.type === "set_thu_mode" ||
       cmd.type === "set_tik_rate" ||
       cmd.type === "set_tik_mode" ||
+      cmd.type === "check_bigo_unconfirmed" ||
+      cmd.type === "toggle_bigo_unconfirmed_reminder" ||
       (cmd.type === "set_po_rate" && !isPoOpenCommand) ||
       (cmd.type === "add_po" && !isPoOpenCommand) ||
       cmd.type === "set_bean_rate" ||
@@ -992,6 +994,33 @@ export class MessageProcessor {
             cmd.mode === "credit"
               ? "✅ Đã đặt chế độ Nạp Tik: Nhập xu đầu mối (+) — khách nhắn Tik ↵ 10k cộng Dư, ADM chuyển khoản trừ Dư."
               : "✅ Đã đặt chế độ Nạp Tik: Nạp cho khách (-) — chỉ ADM nhắn Tik ↵ 10k mới tính âm nợ thêm.",
+        };
+      }
+
+      case "check_bigo_unconfirmed": {
+        if (!this.bigo) {
+          return { replyText: "⚠️ Tính năng Bigo chưa được kích hoạt." };
+        }
+        this.bigo.requestManualUnconfirmedScan();
+        return {
+          replyText: this.bigo.formatUnconfirmedSummaryForAdmin(),
+        };
+      }
+
+      case "toggle_bigo_unconfirmed_reminder": {
+        const updated = this.config.updateBigoUnconfirmedReminderConfig({
+          enabled: cmd.enabled,
+        });
+        this.ledger.addLog(
+          "info",
+          "bigo.unconfirmed_config_updated",
+          `${ctx.senderName} ${updated.enabled ? "BẬT" : "TẮT"} tự động nhắc đơn Bigo chưa xác nhận.`,
+          ctx.group.id
+        );
+        return {
+          replyText: updated.enabled
+            ? `✅ Đã BẬT tự động nhắc đơn "Hóa đơn chưa được xác nhận" (lần 1 sau ${updated.firstDelayMinutes}p, lặp ${updated.repeatIntervalMinutes}p, tối đa ${updated.maxReminders} lần, khung ${String(updated.quietStartHour).padStart(2, "0")}:00–${String(updated.quietEndHour).padStart(2, "0")}:${String(updated.quietEndMinute).padStart(2, "0")}).`
+            : `⏸️ Đã TẮT tự động nhắc đơn "Hóa đơn chưa được xác nhận".`,
         };
       }
 

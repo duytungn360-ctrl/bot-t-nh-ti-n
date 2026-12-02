@@ -2295,17 +2295,21 @@ export class LedgerService {
         }
       }
 
-      // 2. Prune old generated VietQR PNG cards (>7 days by default)
-      const qrDir = path.join(options.uploadsDir, "qr");
-      if (fs.existsSync(qrDir)) {
-        const qrDays = Math.max(1, options.qrRetentionDays ?? 7);
-        const qrCutoffMs = nowMs - qrDays * 24 * 60 * 60_000;
+      // 2. Prune old generated VietQR PNG cards & Bigo unconfirmed reminder cards (>7 days by default)
+      const qrDays = Math.max(1, options.qrRetentionDays ?? 7);
+      const qrCutoffMs = nowMs - qrDays * 24 * 60 * 60_000;
+      const tempSubdirs: Array<{ dir: string; prefix: string }> = [
+        { dir: path.join(options.uploadsDir, "qr"), prefix: "vietqr-" },
+        { dir: path.join(options.uploadsDir, "bigo-reminders"), prefix: "remind-" },
+      ];
+      for (const sub of tempSubdirs) {
+        if (!fs.existsSync(sub.dir)) continue;
         try {
-          const qrEntries = fs.readdirSync(qrDir, { withFileTypes: true });
+          const qrEntries = fs.readdirSync(sub.dir, { withFileTypes: true });
           for (const entry of qrEntries) {
             if (!entry.isFile()) continue;
-            if (!entry.name.startsWith("vietqr-") || !entry.name.endsWith(".png")) continue;
-            const fullPath = path.join(qrDir, entry.name);
+            if (!entry.name.startsWith(sub.prefix) || !entry.name.endsWith(".png")) continue;
+            const fullPath = path.join(sub.dir, entry.name);
             try {
               const st = fs.statSync(fullPath);
               if (st.mtimeMs < qrCutoffMs) {

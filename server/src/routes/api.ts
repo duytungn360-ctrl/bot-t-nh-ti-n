@@ -35,8 +35,10 @@ export function createApiRouter(deps: {
   zaloBot: ZaloBotManager;
   bcms: BcmsService;
   bigo: BigoService;
+  uploadsDir?: string;
 }): express.Router {
   const { ledger, config, billParser, processor, zaloBot, bcms, bigo } = deps;
+  const uploadsDir = deps.uploadsDir ?? path.resolve(process.cwd(), "data", "uploads");
   const router = express.Router();
 
   // Per-group settlement serializer so rapid burst Bigo verifications in the SAME group
@@ -1119,7 +1121,77 @@ export function createApiRouter(deps: {
       defaultBeanRateTiers: pub.bigoDefaultBeanRateTiers,
       beanGroupsCount: bigo.countBeanEmojiGroups(),
       latestBroadcast: bigo.getLatestBroadcastJob(),
+      unconfirmedReminders: bigo.listUnconfirmedReminders({ limit: 80 }),
+      unconfirmedReminderConfig: config.getBigoUnconfirmedReminderConfig(),
+      unconfirmedScanHint: bigo.getUnconfirmedScanHint(),
     });
+  });
+
+  router.put("/bigo/unconfirmed/config", (req, res) => {
+    try {
+      const schema = z.object({
+        enabled: z.boolean().optional(),
+        firstDelayMinutes: z.number().min(10).max(1440).optional(),
+        repeatIntervalMinutes: z.number().min(30).max(4320).optional(),
+        maxReminders: z.number().min(1).max(10).optional(),
+        quietStartHour: z.number().int().min(0).max(23).optional(),
+        quietEndHour: z.number().int().min(0).max(23).optional(),
+        quietEndMinute: z.number().int().min(0).max(59).optional(),
+        messageText: z.string().min(2).max(500).optional(),
+        excludedGroupIds: z.array(z.string()).max(500).optional(),
+      });
+      const body = schema.parse(req.body);
+      const updated = config.updateBigoUnconfirmedReminderConfig(body);
+      ledger.addLog(
+        "info",
+        "bigo.unconfirmed_config_updated",
+        `Cập nhật cấu hình nhắc đơn Bigo chưa xác nhận (${updated.enabled ? "BẬT" : "TẮT"}, lần 1 sau ${updated.firstDelayMinutes}p, lặp ${updated.repeatIntervalMinutes}p, tối đa ${updated.maxReminders} lần).`
+      );
+      res.json({ config: updated });
+    } catch (err) {
+      res.status(400).json({ error: errorMessage(err) });
+    }
+  });
+
+  router.post("/bigo/unconfirmed/scan-now", (_req, res) => {
+    bigo.requestManualUnconfirmedScan();
+    res.json({ ok: true, hint: bigo.getUnconfirmedScanHint() });
+  });
+
+  router.post("/bigo/unconfirmed/remind-now", (req, res) => {
+    try {
+      const key = String(req.body?.portalOrderKey || "").trim();
+      if (!key) {
+        res.status(400).json({ error: "Thiếu portalOrderKey." });
+        return;
+      }
+      const updated = bigo.requestImmediateReminder(key);
+      if (!updated) {
+        res.status(404).json({ error: "Không tìm thấy đơn chưa xác nhận." });
+        return;
+      }
+      res.json({ reminder: updated });
+    } catch (err) {
+      res.status(400).json({ error: errorMessage(err) });
+    }
+  });
+
+  router.post("/bigo/unconfirmed/dismiss", (req, res) => {
+    try {
+      const key = String(req.body?.portalOrderKey || "").trim();
+      if (!key) {
+        res.status(400).json({ error: "Thiếu portalOrderKey." });
+        return;
+      }
+      const updated = bigo.dismissUnconfirmedReminder(key);
+      if (!updated) {
+        res.status(404).json({ error: "Không tìm thấy đơn chưa xác nhận." });
+        return;
+      }
+      res.json({ reminder: updated });
+    } catch (err) {
+      res.status(400).json({ error: errorMessage(err) });
+    }
   });
 
   router.post("/bigo/broadcast-rate", async (req, res) => {
@@ -1324,7 +1396,70 @@ export function createApiRouter(deps: {
     if (meta.bigoPaths !== undefined) {
       bigo.recordBigoExtensionHeartbeat({ bigoPaths: meta.bigoPaths });
     }
-    res.json({ orders: bigo.listOrders({ status: ["verifying"], limit: 50, orderAsc: true }) });
+    res.json({
+      orders: bigo.listOrders({ status: ["verifying"], limit: 50, orderAsc: true }),
+      unconfirmedScanHint: bigo.getUnconfirmedScanHint(),
+    });
+  });
+
+  router.post("/bigo/unconfirmed/sync", requireBridgeToken, (req, res) => {
+    try {
+      const cardSchema = z.object({
+        bigoId: z.string().min(1),
+        beansAmount: z.number().nullable().optional(),
+        usdAmount: z.number().positive(),
+        orderTime: z.string().nullable().optional(),
+        portalStatus: z.string().nullable().optional(),
+        portalNickname: z.string().nullable().optional(),
+        avatarUrl: z.string().nullable().optional(),
+      });
+      const schema = z.object({
+        unconfirmed: z.array(cardSchema).max(200),
+        completedKeys: z.array(z.string()).max(400).optional(),
+        fullScan: z.boolean().optional(),
+        oldestScannedTime: z.string().nullable().optional(),
+      });
+      const body = schema.parse(req.body);
+      const result = bigo.syncUnconfirmedSnapshot(body);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: errorMessage(err) });
+    }
+  });
+
+  router.post("/bigo/unconfirmed/dispatch", requireBridgeToken, async (req, res) => {
+    try {
+      const cropRectSchema = z
+        .object({
+          x: z.number(),
+          y: z.number(),
+          width: z.number(),
+          height: z.number(),
+          dpr: z.number().optional(),
+        })
+        .nullable()
+        .optional();
+      const captureSchema = z.object({
+        portalOrderKey: z.string().min(1),
+        screenshotBase64: z.string().nullable().optional(),
+        cropRect: cropRectSchema,
+        avatarBase64: z.string().nullable().optional(),
+      });
+      const schema = z.object({
+        captures: z.array(captureSchema).min(1).max(30),
+      });
+      const body = schema.parse(req.body);
+      const result = await bigo.dispatchCapturedUnconfirmedReminders({
+        uploadsDir,
+        captures: body.captures,
+      });
+      if (result.queuedGroupsCount > 0) {
+        zaloBot.triggerUnconfirmedReminderWorker();
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: errorMessage(err) });
+    }
   });
 
   router.post("/bigo/orders/:orderId/verify-result", requireBridgeToken, async (req, res) => {

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Bell,
   CheckCircle2,
   Clock,
   Coins,
@@ -95,6 +96,20 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
 
   const [actingOrderId, setActingOrderId] = useState<string | null>(null);
 
+  // Unconfirmed order auto-reminder settings & actions
+  const [remEnabled, setRemEnabled] = useState(true);
+  const [remFirstDelay, setRemFirstDelay] = useState("120");
+  const [remRepeatInterval, setRemRepeatInterval] = useState("360");
+  const [remMaxCount, setRemMaxCount] = useState("3");
+  const [remMessageText, setRemMessageText] = useState(
+    "Đơn này về rồi bấm XÁC NHẬN ĐƠN giúp em nhé. Em cảm ơn ạ! 🙏"
+  );
+  const remDirtyRef = useRef(false);
+  const lastSyncedRemKeyRef = useRef("");
+  const [savingRemCfg, setSavingRemCfg] = useState(false);
+  const [scanningUnconf, setScanningUnconf] = useState(false);
+  const [actingUnconfKey, setActingUnconfKey] = useState<string | null>(null);
+
   // VietQR payout STK & default transfer note
   const [vietBanks, setVietBanks] = useState<VietBankOption[]>([]);
   const [vietqrDefaultNote, setVietqrDefaultNote] = useState("");
@@ -123,6 +138,17 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
             res.latestBroadcast?.tiers
           )
         );
+      }
+      if (res.unconfirmedReminderConfig) {
+        const remKey = JSON.stringify(res.unconfirmedReminderConfig);
+        if (!remDirtyRef.current && remKey !== lastSyncedRemKeyRef.current) {
+          lastSyncedRemKeyRef.current = remKey;
+          setRemEnabled(res.unconfirmedReminderConfig.enabled);
+          setRemFirstDelay(String(res.unconfirmedReminderConfig.firstDelayMinutes));
+          setRemRepeatInterval(String(res.unconfirmedReminderConfig.repeatIntervalMinutes));
+          setRemMaxCount(String(res.unconfirmedReminderConfig.maxReminders));
+          setRemMessageText(res.unconfirmedReminderConfig.messageText);
+        }
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Không tải được dữ liệu Bigo.", "error");
@@ -334,6 +360,82 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
       onNotify("Đang gửi lại các nhóm 🫘 bị lỗi (10–30s/nhóm)!");
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Lỗi gửi lại.", "error");
+    }
+  }
+
+  async function handleSaveUnconfirmedConfig(e: React.FormEvent) {
+    e.preventDefault();
+    const firstMin = Number(remFirstDelay);
+    const repeatMin = Number(remRepeatInterval);
+    const maxCnt = Number(remMaxCount);
+    if (!Number.isFinite(firstMin) || firstMin < 10) {
+      onNotify("Độ trễ nhắc lần 1 tối thiểu 10 phút.", "error");
+      return;
+    }
+    if (!Number.isFinite(repeatMin) || repeatMin < 30) {
+      onNotify("Khoảng cách nhắc lại tối thiểu 30 phút.", "error");
+      return;
+    }
+    if (!Number.isFinite(maxCnt) || maxCnt < 1 || maxCnt > 10) {
+      onNotify("Số lần nhắc tối đa từ 1 đến 10.", "error");
+      return;
+    }
+    setSavingRemCfg(true);
+    try {
+      await api.updateBigoUnconfirmedConfig({
+        enabled: remEnabled,
+        firstDelayMinutes: Math.round(firstMin),
+        repeatIntervalMinutes: Math.round(repeatMin),
+        maxReminders: Math.round(maxCnt),
+        messageText: remMessageText.trim(),
+      });
+      remDirtyRef.current = false;
+      lastSyncedRemKeyRef.current = "";
+      await loadData();
+      onNotify("Đã lưu cấu hình tự động nhắc đơn chưa xác nhận!");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Lỗi lưu cấu hình nhắc xác nhận.", "error");
+    } finally {
+      setSavingRemCfg(false);
+    }
+  }
+
+  async function handleScanUnconfirmedNow() {
+    setScanningUnconf(true);
+    try {
+      await api.scanBigoUnconfirmedNow();
+      onNotify("Đã gửi yêu cầu quét đơn chưa xác nhận — Extension sẽ tự quét ngay khi rảnh bill rút đậu!");
+      await loadData();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Không thể kích hoạt quét.", "error");
+    } finally {
+      setScanningUnconf(false);
+    }
+  }
+
+  async function handleRemindUnconfirmedNow(portalOrderKey: string) {
+    setActingUnconfKey(portalOrderKey);
+    try {
+      await api.remindBigoUnconfirmedNow(portalOrderKey);
+      onNotify("Đã hẹn cắt ảnh & nhắc ngay đơn này khi tab Bigo rảnh!");
+      await loadData();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Không thể nhắc đơn này.", "error");
+    } finally {
+      setActingUnconfKey(null);
+    }
+  }
+
+  async function handleDismissUnconfirmed(portalOrderKey: string) {
+    setActingUnconfKey(portalOrderKey);
+    try {
+      await api.dismissBigoUnconfirmed(portalOrderKey);
+      onNotify("Đã bỏ qua đơn này — Bot sẽ không nhắc nữa.");
+      await loadData();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Lỗi bỏ qua đơn.", "error");
+    } finally {
+      setActingUnconfKey(null);
     }
   }
 
@@ -810,6 +912,231 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
             )}
           </div>
         </div>
+      </div>
+
+      {/* Unconfirmed Order Auto-Reminder Panel ("Hóa đơn chưa được xác nhận") */}
+      <div className="rounded-2xl border border-rose-200 bg-gradient-to-br from-rose-50/50 to-white p-5 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Bell className="h-4 w-4 text-rose-600" />
+            <div>
+              <h4 className="text-sm font-bold text-slate-900">
+                Tự động cắt ảnh &amp; nhắc đơn &ldquo;Hóa đơn chưa được xác nhận&rdquo;
+              </h4>
+              <p className="text-xs text-slate-500">
+                Luồng phụ ưu tiên thấp: chỉ quét khi rảnh bill rút đậu &ge; 60s, dừng tức thì nếu có bill mới. Khung giờ 09:00–22:30, giãn cách 25–45s/nhóm.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            {(data?.unconfirmedScanHint?.pendingQueueCount ?? 0) > 0 && (
+              <span className="rounded-full bg-amber-100 px-2.5 py-1 text-[11px] font-semibold text-amber-800">
+                Đang gửi giãn cách: {data?.unconfirmedScanHint?.pendingQueueCount} nhóm
+              </span>
+            )}
+            <button
+              type="button"
+              disabled={scanningUnconf}
+              onClick={() => void handleScanUnconfirmedNow()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${scanningUnconf ? "animate-spin" : ""}`} />
+              Quét khi rảnh
+            </button>
+          </div>
+        </div>
+
+        <form onSubmit={handleSaveUnconfirmedConfig} className="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-12">
+          <div className="flex items-center gap-3 lg:col-span-12">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-800">
+              <input
+                type="checkbox"
+                checked={remEnabled}
+                onChange={(e) => {
+                  remDirtyRef.current = true;
+                  setRemEnabled(e.target.checked);
+                }}
+                className="h-4 w-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+              />
+              Bật tự động nhắc vào nhóm CTV &amp; 🫘 (kèm ảnh cắt thẻ đơn)
+            </label>
+            {data?.unconfirmedScanHint?.lastSyncAt && (
+              <span className="text-[11px] text-slate-400">
+                Quét gần nhất: {formatDateTime(data.unconfirmedScanHint.lastSyncAt)}
+              </span>
+            )}
+          </div>
+
+          <div className="lg:col-span-6">
+            <label className="text-[11px] font-semibold text-slate-600">
+              Nội dung tin nhắn kèm ảnh cắt thẻ
+            </label>
+            <input
+              type="text"
+              value={remMessageText}
+              onChange={(e) => {
+                remDirtyRef.current = true;
+                setRemMessageText(e.target.value);
+              }}
+              className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-rose-500"
+            />
+          </div>
+
+          <div className="grid grid-cols-3 gap-2 lg:col-span-4">
+            <div>
+              <label className="text-[11px] font-semibold text-slate-600">Lần 1 (phút)</label>
+              <input
+                type="number"
+                min={10}
+                max={1440}
+                value={remFirstDelay}
+                onChange={(e) => {
+                  remDirtyRef.current = true;
+                  setRemFirstDelay(e.target.value);
+                }}
+                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-bold text-slate-900 outline-none focus:border-rose-500"
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-semibold text-slate-600">Lặp lại (phút)</label>
+              <input
+                type="number"
+                min={30}
+                max={4320}
+                value={remRepeatInterval}
+                onChange={(e) => {
+                  remDirtyRef.current = true;
+                  setRemRepeatInterval(e.target.value);
+                }}
+                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-bold text-slate-900 outline-none focus:border-rose-500"
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-semibold text-slate-600">Tối đa (lần)</label>
+              <input
+                type="number"
+                min={1}
+                max={10}
+                value={remMaxCount}
+                onChange={(e) => {
+                  remDirtyRef.current = true;
+                  setRemMaxCount(e.target.value);
+                }}
+                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-bold text-slate-900 outline-none focus:border-rose-500"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-end lg:col-span-2">
+            <button
+              type="submit"
+              disabled={savingRemCfg}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-rose-600 px-3 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+            >
+              <Save className="h-3.5 w-3.5" />
+              Lưu cấu hình
+            </button>
+          </div>
+        </form>
+
+        {(data?.unconfirmedReminders?.length ?? 0) > 0 ? (
+          <div className="mt-4 overflow-x-auto">
+            <table className="w-full min-w-[720px] border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-rose-100 text-[11px] font-semibold text-slate-500 uppercase">
+                  <th className="py-2 pr-3">Bigo ID &amp; Đậu</th>
+                  <th className="py-2 pr-3">Nhóm Zalo khớp</th>
+                  <th className="py-2 pr-3">Trạng thái nhắc</th>
+                  <th className="py-2 text-right">Thao tác</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {(data?.unconfirmedReminders ?? []).slice(0, 30).map((r) => (
+                  <tr key={r.portalOrderKey} className="hover:bg-rose-50/30">
+                    <td className="py-2.5 pr-3 align-top">
+                      <div className="font-bold text-slate-900">
+                        {r.bigoId}
+                        {r.portalNickname ? (
+                          <span className="ml-1.5 font-normal text-slate-500">
+                            ({r.portalNickname})
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        ${r.usdAmount} • {formatNumber(r.beansAmount)} đậu
+                        {r.orderTime ? ` • ${r.orderTime}` : ""}
+                      </div>
+                    </td>
+                    <td className="py-2.5 pr-3 align-top">
+                      {r.groupName ? (
+                        <span className="font-semibold text-slate-800">{r.groupName}</span>
+                      ) : (
+                        <span className="text-[11px] text-slate-400">
+                          Chưa khớp đơn trong sổ (không gửi bừa)
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2.5 pr-3 align-top">
+                      {r.status === "completed" ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+                          <CheckCircle2 className="h-3 w-3" />
+                          Đã xác nhận xong
+                        </span>
+                      ) : r.status === "dismissed" ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-500">
+                          Đã bỏ qua
+                        </span>
+                      ) : r.status === "maxed_out" ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
+                          Đã nhắc đủ {r.reminderCount}/{data?.unconfirmedReminderConfig?.maxReminders ?? 3} lần
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2.5 py-0.5 text-[11px] font-semibold text-rose-700">
+                          <Clock className="h-3 w-3" />
+                          Đang theo dõi ({r.reminderCount}/{data?.unconfirmedReminderConfig?.maxReminders ?? 3} lần)
+                        </span>
+                      )}
+                      {r.lastRemindedAt && (
+                        <div className="mt-0.5 text-[10.5px] text-slate-400">
+                          Nhắc gần nhất: {formatDateTime(r.lastRemindedAt)}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-2.5 text-right align-top">
+                      {(r.status === "tracking" || r.status === "maxed_out") && (
+                        <div className="inline-flex items-center gap-1.5">
+                          {r.groupId && (
+                            <button
+                              type="button"
+                              disabled={actingUnconfKey === r.portalOrderKey}
+                              onClick={() => void handleRemindUnconfirmedNow(r.portalOrderKey)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                            >
+                              <Send className="h-3 w-3" />
+                              Nhắc ngay
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={actingUnconfKey === r.portalOrderKey}
+                            onClick={() => void handleDismissUnconfirmed(r.portalOrderKey)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-200 disabled:opacity-50"
+                          >
+                            Bỏ qua
+                          </button>
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="mt-3 text-xs text-slate-400">
+            Chưa ghi nhận đơn nào ở trạng thái &ldquo;Hóa đơn chưa được xác nhận&rdquo; (khi tab Bigo rảnh Extension sẽ tự đồng bộ).
+          </p>
+        )}
       </div>
 
       {/* Withdrawal Orders Table */}

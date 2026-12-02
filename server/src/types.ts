@@ -19,6 +19,59 @@ export interface BeanRateTier {
 
 export type BigoWithdrawStatus = "verifying" | "pending" | "approved" | "rejected" | "duplicate";
 
+export type BigoUnconfirmedReminderStatus = "tracking" | "completed" | "dismissed" | "maxed_out";
+
+export interface BigoUnconfirmedReminder {
+  portalOrderKey: string;
+  bigoOrderId: string | null;
+  groupId: string | null;
+  zaloGroupId: string | null;
+  groupName: string | null;
+  bigoId: string;
+  portalNickname: string | null;
+  beansAmount: number;
+  usdAmount: number;
+  orderTime: string | null;
+  avatarUrl: string | null;
+  portalStatus: string;
+  status: BigoUnconfirmedReminderStatus;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  reminderCount: number;
+  lastRemindedAt: string | null;
+  forceRemindRequestedAt: string | null;
+  lastImageUrl: string | null;
+  completedAt: string | null;
+  updatedAt: string;
+}
+
+export interface BigoUnconfirmedReminderConfig {
+  enabled: boolean;
+  firstDelayMinutes: number;
+  repeatIntervalMinutes: number;
+  maxReminders: number;
+  quietStartHour: number;
+  quietEndHour: number;
+  quietEndMinute: number;
+  messageText: string;
+  excludedGroupIds: string[];
+}
+
+export interface BigoUnconfirmedQueueItem {
+  id: string;
+  groupId: string;
+  zaloGroupId: string;
+  groupName: string;
+  portalOrderKeys: string[];
+  messageText: string;
+  attachmentPath: string | null;
+  status: "pending" | "sent" | "failed" | "cancelled";
+  attempts: number;
+  lastError: string | null;
+  createdAt: string;
+  sentAt: string | null;
+}
+
 export interface BigoWithdrawOrder {
   id: string;
   shortCode: string;

@@ -8,7 +8,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.11";
+  const SCRIPT_VERSION = "2.8.12";
   if (window.__zaloKcBcmsVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBcmsCleanup === "function") {
     try {

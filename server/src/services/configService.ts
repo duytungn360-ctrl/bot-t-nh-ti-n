@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { AppDatabase } from "../db/database.js";
-import type { AppSettings, BeanRateTier } from "../types.js";
+import type { AppSettings, BeanRateTier, BigoUnconfirmedReminderConfig } from "../types.js";
 import { DEFAULT_BEAN_RATE_TIERS } from "./beanRate.js";
 
 const KEY_GEMINI_API_KEY = "gemini_api_key";
@@ -25,7 +25,20 @@ const KEY_BIGO_PHONE = "bigo_login_phone";
 const KEY_BIGO_PASSWORD_ENC = "bigo_login_password_enc";
 const KEY_BIGO_AUTO_RELOGIN = "bigo_auto_relogin";
 const KEY_BIGO_DEFAULT_BEAN_TIERS = "bigo_default_bean_rate_tiers";
+const KEY_BIGO_UNCONFIRMED_REMINDER_CFG = "bigo_unconfirmed_reminder_config";
 const KEY_VIETQR_DEFAULT_NOTE = "vietqr_default_note";
+
+export const DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG: BigoUnconfirmedReminderConfig = {
+  enabled: true,
+  firstDelayMinutes: 120,
+  repeatIntervalMinutes: 360,
+  maxReminders: 3,
+  quietStartHour: 9,
+  quietEndHour: 22,
+  quietEndMinute: 30,
+  messageText: "Đơn này về rồi bấm XÁC NHẬN ĐƠN giúp em nhé. Em cảm ơn ạ! 🙏",
+  excludedGroupIds: [],
+};
 const KEY_DEBT_REPORT_GROUP_ID = "debt_report_group_id";
 
 function maskSecret(secret: string | null): string | null {
@@ -289,6 +302,99 @@ export class ConfigService {
     }
     this.db.setSetting(KEY_BIGO_DEFAULT_BEAN_TIERS, JSON.stringify(clean));
     return clean;
+  }
+
+  public getBigoUnconfirmedReminderConfig(): BigoUnconfirmedReminderConfig {
+    const raw = this.db.getSetting(KEY_BIGO_UNCONFIRMED_REMINDER_CFG);
+    if (!raw) return { ...DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG };
+    try {
+      const p = JSON.parse(raw) as Partial<BigoUnconfirmedReminderConfig>;
+      const firstDelay = Number(p.firstDelayMinutes);
+      const repeatInterval = Number(p.repeatIntervalMinutes);
+      const maxRem = Number(p.maxReminders);
+      const qStart = Number(p.quietStartHour);
+      const qEndH = Number(p.quietEndHour);
+      const qEndM = Number(p.quietEndMinute);
+      return {
+        enabled: typeof p.enabled === "boolean" ? p.enabled : DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG.enabled,
+        firstDelayMinutes:
+          Number.isFinite(firstDelay) && firstDelay >= 10 && firstDelay <= 1440
+            ? Math.round(firstDelay)
+            : DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG.firstDelayMinutes,
+        repeatIntervalMinutes:
+          Number.isFinite(repeatInterval) && repeatInterval >= 30 && repeatInterval <= 4320
+            ? Math.round(repeatInterval)
+            : DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG.repeatIntervalMinutes,
+        maxReminders:
+          Number.isFinite(maxRem) && maxRem >= 1 && maxRem <= 10
+            ? Math.round(maxRem)
+            : DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG.maxReminders,
+        quietStartHour:
+          Number.isFinite(qStart) && qStart >= 0 && qStart <= 23
+            ? Math.floor(qStart)
+            : DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG.quietStartHour,
+        quietEndHour:
+          Number.isFinite(qEndH) && qEndH >= 0 && qEndH <= 23
+            ? Math.floor(qEndH)
+            : DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG.quietEndHour,
+        quietEndMinute:
+          Number.isFinite(qEndM) && qEndM >= 0 && qEndM <= 59
+            ? Math.floor(qEndM)
+            : DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG.quietEndMinute,
+        messageText:
+          typeof p.messageText === "string" && p.messageText.trim()
+            ? p.messageText.trim().slice(0, 500)
+            : DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG.messageText,
+        excludedGroupIds: Array.isArray(p.excludedGroupIds)
+          ? Array.from(new Set(p.excludedGroupIds.map((x) => String(x || "").trim()).filter(Boolean)))
+          : [],
+      };
+    } catch {
+      return { ...DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG };
+    }
+  }
+
+  public updateBigoUnconfirmedReminderConfig(
+    patch: Partial<BigoUnconfirmedReminderConfig>
+  ): BigoUnconfirmedReminderConfig {
+    const cur = this.getBigoUnconfirmedReminderConfig();
+    const next: BigoUnconfirmedReminderConfig = {
+      enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : cur.enabled,
+      firstDelayMinutes:
+        patch.firstDelayMinutes !== undefined && Number.isFinite(patch.firstDelayMinutes)
+          ? Math.min(1440, Math.max(10, Math.round(patch.firstDelayMinutes)))
+          : cur.firstDelayMinutes,
+      repeatIntervalMinutes:
+        patch.repeatIntervalMinutes !== undefined && Number.isFinite(patch.repeatIntervalMinutes)
+          ? Math.min(4320, Math.max(30, Math.round(patch.repeatIntervalMinutes)))
+          : cur.repeatIntervalMinutes,
+      maxReminders:
+        patch.maxReminders !== undefined && Number.isFinite(patch.maxReminders)
+          ? Math.min(10, Math.max(1, Math.round(patch.maxReminders)))
+          : cur.maxReminders,
+      quietStartHour:
+        patch.quietStartHour !== undefined && Number.isFinite(patch.quietStartHour)
+          ? Math.min(23, Math.max(0, Math.floor(patch.quietStartHour)))
+          : cur.quietStartHour,
+      quietEndHour:
+        patch.quietEndHour !== undefined && Number.isFinite(patch.quietEndHour)
+          ? Math.min(23, Math.max(0, Math.floor(patch.quietEndHour)))
+          : cur.quietEndHour,
+      quietEndMinute:
+        patch.quietEndMinute !== undefined && Number.isFinite(patch.quietEndMinute)
+          ? Math.min(59, Math.max(0, Math.floor(patch.quietEndMinute)))
+          : cur.quietEndMinute,
+      messageText:
+        patch.messageText !== undefined && patch.messageText.trim()
+          ? patch.messageText.trim().slice(0, 500)
+          : cur.messageText,
+      excludedGroupIds:
+        patch.excludedGroupIds !== undefined
+          ? Array.from(new Set(patch.excludedGroupIds.map((x) => String(x || "").trim()).filter(Boolean)))
+          : cur.excludedGroupIds,
+    };
+    this.db.setSetting(KEY_BIGO_UNCONFIRMED_REMINDER_CFG, JSON.stringify(next));
+    return next;
   }
 
   public getVietQrDefaultNote(): string {

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import path from "node:path";
 import type { AppDatabase } from "../db/database.js";
 import type {
   BeanBroadcastItemStatus,
@@ -6,6 +7,10 @@ import type {
   BeanRateBroadcastItem,
   BeanRateBroadcastJob,
   BeanRateTier,
+  BigoUnconfirmedQueueItem,
+  BigoUnconfirmedReminder,
+  BigoUnconfirmedReminderConfig,
+  BigoUnconfirmedReminderStatus,
   BigoWithdrawOrder,
   BigoWithdrawStatus,
   Group,
@@ -17,9 +22,15 @@ import {
   formatUsdAmount,
   resolveBeanRateForUsd,
 } from "./beanRate.js";
+import {
+  composeAndSaveBigoReminderPng,
+  cropBigoCardFromScreenshot,
+  renderBigoUnconfirmedCardPng,
+  type BigoCardCropRect,
+} from "./bigoCardImage.js";
 import type { ConfigService } from "./configService.js";
 import { formatNumber, formatSignedVnd } from "./format.js";
-import type { LedgerService } from "./ledger.js";
+import { isCtvOrBeanGroupName, type LedgerService } from "./ledger.js";
 
 export function isBeanEmojiGroup(groupName: string | null | undefined): boolean {
   return String(groupName || "").includes("🫘");
@@ -130,12 +141,45 @@ function isOrderTimeMatching(
   return pa.minute === pb.minute;
 }
 
+export function isPortalStatusUnconfirmed(portalStatus: string | null | undefined): boolean {
+  const norm = normalizeStatusText(portalStatus);
+  if (!norm || isPortalStatusCancelled(norm)) return false;
+  return (
+    norm.includes("hoa don chua duoc xac nhan") ||
+    norm.includes("chua duoc xac nhan") ||
+    norm.includes("bill not confirmed") ||
+    norm.includes("invoice not confirmed") ||
+    norm.includes("unconfirmed")
+  );
+}
+
+function isWithinQuietHours(nowDate: Date, cfg: BigoUnconfirmedReminderConfig): boolean {
+  const curMin = nowDate.getHours() * 60 + nowDate.getMinutes();
+  const startMin = cfg.quietStartHour * 60;
+  const endMin = cfg.quietEndHour * 60 + cfg.quietEndMinute;
+  if (startMin <= endMin) {
+    return curMin >= startMin && curMin <= endMin;
+  }
+  return curMin >= startMin || curMin <= endMin;
+}
+
+function parsePortalOrderTimeMs(raw: string | null | undefined): number | null {
+  const p = parseOrderTimeParts(raw);
+  if (!p) return null;
+  const isoLike = p.exact.length >= 19 ? p.exact.replace(" ", "T") : `${p.minute.replace(" ", "T")}:00`;
+  const ms = new Date(isoLike).getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
+
 export class BigoService {
   private lastBigoExtensionSeenMs = 0;
   private bigoOpenPaths: string[] = [];
   private bigoLoggedOut = false;
   private lastBigoAlertMessage: string | null = null;
+  private lastUnconfirmedSyncAtMs = 0;
+  private manualUnconfirmedScanRequestedAtMs = 0;
   private readonly pendingVerifyWaiters = new Set<() => void>();
+  private readonly unconfirmedQueueWaiters = new Set<() => void>();
 
   constructor(
     private readonly database: AppDatabase,
@@ -454,6 +498,14 @@ export class BigoService {
       params.group.id
     );
 
+    if (params.isConfirmationBill) {
+      this.markUnconfirmedCompletedByMatch({
+        bigoId,
+        usdAmount,
+        orderTime: params.parsedAI.transferTime,
+      });
+    }
+
     return {
       order: this.getOrderByIdOrCode(id)!,
       zaloReplyText: params.isConfirmationBill
@@ -724,6 +776,14 @@ export class BigoService {
         `${reason} (${order.bigoId} - $${formatUsdAmount(order.usdAmount)} | #${order.shortCode})`,
         group.id
       );
+
+      if (params.isConfirmationBill) {
+        this.markUnconfirmedCompletedByMatch({
+          bigoId: order.bigoId,
+          usdAmount: order.usdAmount,
+          orderTime: order.orderTime,
+        });
+      }
 
       return {
         order: this.getOrderByIdOrCode(order.id)!,
@@ -1635,5 +1695,794 @@ export class BigoService {
       throw err;
     }
     return this.getBroadcastJobById(jobId);
+  }
+
+  // ==================== UNCONFIRMED ORDER REMINDER ("Hóa đơn chưa được xác nhận") ====================
+
+  public onUnconfirmedQueueReady(listener: () => void): () => void {
+    this.unconfirmedQueueWaiters.add(listener);
+    return () => this.unconfirmedQueueWaiters.delete(listener);
+  }
+
+  private notifyUnconfirmedQueueWaiters(): void {
+    for (const wake of Array.from(this.unconfirmedQueueWaiters)) {
+      try {
+        wake();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  public requestManualUnconfirmedScan(): void {
+    this.manualUnconfirmedScanRequestedAtMs = Date.now();
+  }
+
+  public getUnconfirmedScanHint(nowDate = new Date()): {
+    reminderEnabled: boolean;
+    withinQuietHours: boolean;
+    hasForceRequests: boolean;
+    manualScanRequested: boolean;
+    lastSyncAt: string | null;
+    pendingQueueCount: number;
+  } {
+    const cfg = this.config.getBigoUnconfirmedReminderConfig();
+    const forceRow = this.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM bigo_unconfirmed_reminders WHERE status = 'tracking' AND force_remind_requested_at IS NOT NULL"
+      )
+      .get() as { cnt: number };
+    const queueRow = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM bigo_unconfirmed_queue WHERE status = 'pending'")
+      .get() as { cnt: number };
+    const manualScanRequested =
+      this.manualUnconfirmedScanRequestedAtMs > 0 &&
+      this.manualUnconfirmedScanRequestedAtMs > this.lastUnconfirmedSyncAtMs;
+    return {
+      reminderEnabled: cfg.enabled,
+      withinQuietHours: isWithinQuietHours(nowDate, cfg),
+      hasForceRequests: Number(forceRow?.cnt ?? 0) > 0,
+      manualScanRequested,
+      lastSyncAt:
+        this.lastUnconfirmedSyncAtMs > 0
+          ? new Date(this.lastUnconfirmedSyncAtMs).toISOString()
+          : null,
+      pendingQueueCount: Number(queueRow?.cnt ?? 0),
+    };
+  }
+
+  private mapUnconfirmedRow(row: Record<string, unknown>): BigoUnconfirmedReminder {
+    const rawImgPath = row.last_image_path ? String(row.last_image_path) : null;
+    const imgBase = rawImgPath ? path.basename(rawImgPath) : null;
+    return {
+      portalOrderKey: String(row.portal_order_key),
+      bigoOrderId: row.bigo_order_id ? String(row.bigo_order_id) : null,
+      groupId: row.group_id ? String(row.group_id) : null,
+      zaloGroupId: row.zalo_group_id ? String(row.zalo_group_id) : null,
+      groupName: row.group_name ? String(row.group_name) : null,
+      bigoId: String(row.bigo_id),
+      portalNickname: row.portal_nickname ? String(row.portal_nickname) : null,
+      beansAmount: Number(row.beans_amount ?? 0),
+      usdAmount: Number(row.usd_amount ?? 0),
+      orderTime: row.order_time ? String(row.order_time) : null,
+      avatarUrl: row.avatar_url ? String(row.avatar_url) : null,
+      portalStatus: String(row.portal_status ?? "Hóa đơn chưa được xác nhận"),
+      status: String(row.status) as BigoUnconfirmedReminderStatus,
+      firstSeenAt: String(row.first_seen_at),
+      lastSeenAt: String(row.last_seen_at),
+      reminderCount: Number(row.reminder_count ?? 0),
+      lastRemindedAt: row.last_reminded_at ? String(row.last_reminded_at) : null,
+      forceRemindRequestedAt: row.force_remind_requested_at
+        ? String(row.force_remind_requested_at)
+        : null,
+      lastImageUrl: imgBase ? `/uploads/bigo-reminders/${imgBase}` : null,
+      completedAt: row.completed_at ? String(row.completed_at) : null,
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  public listUnconfirmedReminders(options?: {
+    status?: BigoUnconfirmedReminderStatus[];
+    limit?: number;
+  }): BigoUnconfirmedReminder[] {
+    const limit = Math.min(200, Math.max(1, options?.limit ?? 80));
+    const statuses = options?.status && options.status.length > 0 ? options.status : null;
+    const where = statuses ? `WHERE status IN (${statuses.map(() => "?").join(",")})` : "";
+    const args: Array<string | number> = statuses ? [...statuses, limit] : [limit];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bigo_unconfirmed_reminders ${where}
+         ORDER BY CASE status WHEN 'tracking' THEN 0 WHEN 'maxed_out' THEN 1 WHEN 'dismissed' THEN 2 ELSE 3 END,
+                  last_seen_at DESC
+         LIMIT ?`
+      )
+      .all(...args) as Record<string, unknown>[];
+    return rows.map((r) => this.mapUnconfirmedRow(r));
+  }
+
+  public dismissUnconfirmedReminder(portalOrderKey: string): BigoUnconfirmedReminder | null {
+    const key = portalOrderKey.trim();
+    const existing = this.db
+      .prepare("SELECT * FROM bigo_unconfirmed_reminders WHERE portal_order_key = ? LIMIT 1")
+      .get(key) as Record<string, unknown> | undefined;
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE bigo_unconfirmed_reminders
+         SET status = 'dismissed', force_remind_requested_at = NULL, updated_at = ?
+         WHERE portal_order_key = ?`
+      )
+      .run(now, key);
+    this.prunePendingQueueForClosedOrders();
+    const updated = this.db
+      .prepare("SELECT * FROM bigo_unconfirmed_reminders WHERE portal_order_key = ? LIMIT 1")
+      .get(key) as Record<string, unknown>;
+    return this.mapUnconfirmedRow(updated);
+  }
+
+  public requestImmediateReminder(portalOrderKey: string): BigoUnconfirmedReminder | null {
+    const key = portalOrderKey.trim();
+    const existing = this.db
+      .prepare("SELECT * FROM bigo_unconfirmed_reminders WHERE portal_order_key = ? LIMIT 1")
+      .get(key) as Record<string, unknown> | undefined;
+    if (!existing) return null;
+    if (!existing.group_id || !existing.zalo_group_id) {
+      throw new Error("Đơn này chưa khớp được nhóm Zalo nào trong sổ nên không thể tự nhắc.");
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE bigo_unconfirmed_reminders
+         SET status = 'tracking', force_remind_requested_at = ?, updated_at = ?
+         WHERE portal_order_key = ?`
+      )
+      .run(now, now, key);
+    this.manualUnconfirmedScanRequestedAtMs = Date.now();
+    const updated = this.db
+      .prepare("SELECT * FROM bigo_unconfirmed_reminders WHERE portal_order_key = ? LIMIT 1")
+      .get(key) as Record<string, unknown>;
+    return this.mapUnconfirmedRow(updated);
+  }
+
+  public markUnconfirmedCompletedByMatch(params: {
+    bigoId: string;
+    usdAmount: number;
+    orderTime?: string | null;
+  }): number {
+    const rows = this.db
+      .prepare(
+        `SELECT portal_order_key, order_time FROM bigo_unconfirmed_reminders
+         WHERE status IN ('tracking', 'maxed_out')
+           AND LOWER(bigo_id) = LOWER(?)
+           AND ABS(usd_amount - ?) < 0.01`
+      )
+      .all(params.bigoId.trim(), params.usdAmount) as Array<{
+      portal_order_key: string;
+      order_time: string | null;
+    }>;
+    if (rows.length === 0) return 0;
+
+    const matched = params.orderTime?.trim()
+      ? rows.filter(
+          (r) =>
+            isOrderTimeMatching(params.orderTime, r.order_time, "exact") ||
+            isOrderTimeMatching(params.orderTime, r.order_time, "minute")
+        )
+      : rows.length === 1
+        ? rows
+        : [];
+    if (matched.length === 0) return 0;
+
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `UPDATE bigo_unconfirmed_reminders
+       SET status = 'completed', force_remind_requested_at = NULL, completed_at = ?, updated_at = ?
+       WHERE portal_order_key = ?`
+    );
+    for (const m of matched) {
+      stmt.run(now, now, m.portal_order_key);
+    }
+    this.prunePendingQueueForClosedOrders();
+    return matched.length;
+  }
+
+  private prunePendingQueueForClosedOrders(): void {
+    const pendingRows = this.db
+      .prepare("SELECT id, portal_order_keys_json FROM bigo_unconfirmed_queue WHERE status = 'pending'")
+      .all() as Array<{ id: string; portal_order_keys_json: string }>;
+    if (pendingRows.length === 0) return;
+
+    const checkStmt = this.db.prepare(
+      "SELECT status FROM bigo_unconfirmed_reminders WHERE portal_order_key = ? LIMIT 1"
+    );
+    const cancelStmt = this.db.prepare(
+      "UPDATE bigo_unconfirmed_queue SET status = 'cancelled', last_error = 'Đơn đã được xác nhận trước khi gửi' WHERE id = ?"
+    );
+    for (const row of pendingRows) {
+      let keys: string[] = [];
+      try {
+        keys = JSON.parse(row.portal_order_keys_json) as string[];
+      } catch {
+        keys = [];
+      }
+      const anyStillTracking = keys.some((k) => {
+        const r = checkStmt.get(k) as { status: string } | undefined;
+        return r?.status === "tracking";
+      });
+      if (!anyStillTracking) {
+        cancelStmt.run(row.id);
+      }
+    }
+  }
+
+  private findApprovedWithdrawMatchForCard(card: {
+    bigoId: string;
+    usdAmount: number;
+    beansAmount: number;
+    orderTime?: string | null;
+    portalOrderKey: string;
+  }): { id: string; group_id: string; verified_at: string | null } | null {
+    const byKey = this.db
+      .prepare(
+        "SELECT id, group_id, verified_at FROM bigo_withdraw_orders WHERE portal_order_key = ? AND status = 'approved' LIMIT 1"
+      )
+      .get(card.portalOrderKey) as
+      | { id: string; group_id: string; verified_at: string | null }
+      | undefined;
+    if (byKey) return byKey;
+
+    if (card.orderTime?.trim()) {
+      const candidates = this.db
+        .prepare(
+          `SELECT id, group_id, order_time, verified_at FROM bigo_withdraw_orders
+           WHERE status = 'approved'
+             AND LOWER(bigo_id) = LOWER(?)
+             AND ABS(usd_amount - ?) < 0.01
+           ORDER BY created_at DESC
+           LIMIT 10`
+        )
+        .all(card.bigoId.trim(), card.usdAmount) as Array<{
+        id: string;
+        group_id: string;
+        order_time: string | null;
+        verified_at: string | null;
+      }>;
+      const byMinute = candidates.find(
+        (c) =>
+          isOrderTimeMatching(card.orderTime, c.order_time, "exact") ||
+          isOrderTimeMatching(card.orderTime, c.order_time, "minute")
+      );
+      if (byMinute) {
+        return { id: byMinute.id, group_id: byMinute.group_id, verified_at: byMinute.verified_at };
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Phase 1 (Lightweight Metadata Sync from bigo.tv):
+   * Records all currently visible "Hóa đơn chưa được xác nhận" cards, marks completed ones DONE,
+   * and returns ONLY the exact `dueKeys` that actually need a cropped screenshot & reminder RIGHT NOW!
+   */
+  public syncUnconfirmedSnapshot(params: {
+    unconfirmed: Array<{
+      bigoId: string;
+      beansAmount?: number | null;
+      usdAmount: number;
+      orderTime?: string | null;
+      portalStatus?: string | null;
+      portalNickname?: string | null;
+      avatarUrl?: string | null;
+    }>;
+    completedKeys?: string[];
+    fullScan?: boolean;
+    oldestScannedTime?: string | null;
+    now?: Date;
+  }): {
+    trackedCount: number;
+    completedCount: number;
+    dueKeys: string[];
+    withinQuietHours: boolean;
+    reminderEnabled: boolean;
+  } {
+    const nowDate = params.now ?? new Date();
+    const nowMs = nowDate.getTime();
+    const nowIso = nowDate.toISOString();
+    this.lastUnconfirmedSyncAtMs = nowMs;
+
+    const cfg = this.config.getBigoUnconfirmedReminderConfig();
+    const excludedSet = new Set(cfg.excludedGroupIds);
+    const seenUnconfirmedKeys = new Set<string>();
+    const groupMap = new Map(this.ledger.listGroups().map((g) => [g.id, g]));
+
+    for (const raw of params.unconfirmed) {
+      const bigoId = String(raw.bigoId || "").trim();
+      const usdAmount = Number(raw.usdAmount || 0);
+      const beansAmount = Math.max(0, Math.round(Number(raw.beansAmount || 0)));
+      const orderTime = raw.orderTime?.trim() || null;
+      if (!bigoId || !Number.isFinite(usdAmount) || usdAmount <= 0) continue;
+
+      const portalOrderKey = buildBigoPortalOrderKey({
+        bigoId,
+        usdAmount,
+        orderTime,
+        beansAmount,
+      });
+      seenUnconfirmedKeys.add(portalOrderKey);
+
+      const matchedOrder = this.findApprovedWithdrawMatchForCard({
+        bigoId,
+        usdAmount,
+        beansAmount,
+        orderTime,
+        portalOrderKey,
+      });
+      const matchedGroup = matchedOrder ? groupMap.get(matchedOrder.group_id) ?? null : null;
+
+      const existing = this.db
+        .prepare("SELECT * FROM bigo_unconfirmed_reminders WHERE portal_order_key = ? LIMIT 1")
+        .get(portalOrderKey) as Record<string, unknown> | undefined;
+
+      if (existing) {
+        // Re-link group if previously unmatched and now matched, keep first_seen_at & reminder_count intact!
+        const nextGroupId = matchedGroup?.id ?? (existing.group_id ? String(existing.group_id) : null);
+        const nextZaloGroupId =
+          matchedGroup?.zaloGroupId ?? (existing.zalo_group_id ? String(existing.zalo_group_id) : null);
+        const nextGroupName =
+          matchedGroup?.name ?? (existing.group_name ? String(existing.group_name) : null);
+        const nextOrderId =
+          matchedOrder?.id ?? (existing.bigo_order_id ? String(existing.bigo_order_id) : null);
+        this.db
+          .prepare(
+            `UPDATE bigo_unconfirmed_reminders
+             SET bigo_order_id = ?, group_id = ?, zalo_group_id = ?, group_name = ?,
+                 portal_nickname = COALESCE(?, portal_nickname),
+                 beans_amount = CASE WHEN ? > 0 THEN ? ELSE beans_amount END,
+                 avatar_url = COALESCE(?, avatar_url),
+                 portal_status = ?, last_seen_at = ?, updated_at = ?
+             WHERE portal_order_key = ?`
+          )
+          .run(
+            nextOrderId,
+            nextGroupId,
+            nextZaloGroupId,
+            nextGroupName,
+            raw.portalNickname?.trim() || null,
+            beansAmount,
+            beansAmount,
+            raw.avatarUrl?.trim() || null,
+            raw.portalStatus?.trim() || "Hóa đơn chưa được xác nhận",
+            nowIso,
+            nowIso,
+            portalOrderKey
+          );
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO bigo_unconfirmed_reminders (
+              portal_order_key, bigo_order_id, group_id, zalo_group_id, group_name,
+              bigo_id, portal_nickname, beans_amount, usd_amount, order_time, avatar_url,
+              portal_status, status, first_seen_at, last_seen_at, reminder_count, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'tracking', ?, ?, 0, ?)`
+          )
+          .run(
+            portalOrderKey,
+            matchedOrder?.id ?? null,
+            matchedGroup?.id ?? null,
+            matchedGroup?.zaloGroupId ?? null,
+            matchedGroup?.name ?? null,
+            bigoId,
+            raw.portalNickname?.trim() || null,
+            beansAmount,
+            Number(usdAmount.toFixed(2)),
+            orderTime,
+            raw.avatarUrl?.trim() || null,
+            raw.portalStatus?.trim() || "Hóa đơn chưa được xác nhận",
+            nowIso,
+            nowIso,
+            nowIso
+          );
+      }
+    }
+
+    let completedCount = 0;
+    const markCompletedStmt = this.db.prepare(
+      `UPDATE bigo_unconfirmed_reminders
+       SET status = 'completed', force_remind_requested_at = NULL, completed_at = ?, updated_at = ?
+       WHERE portal_order_key = ? AND status IN ('tracking', 'maxed_out')`
+    );
+
+    // 1. Explicitly observed as "Đơn hàng đã hoàn tất" on bigo.tv
+    if (Array.isArray(params.completedKeys)) {
+      for (const ck of params.completedKeys) {
+        if (!ck || seenUnconfirmedKeys.has(ck)) continue;
+        const res = markCompletedStmt.run(nowIso, nowIso, ck);
+        completedCount += Number(res.changes ?? 0);
+      }
+    }
+
+    // 2. On a completed (non-aborted) scan, any previously tracked order whose order_time falls
+    //    within the scanned window (> oldestScannedTime) and is no longer "Hóa đơn chưa được xác nhận" is DONE!
+    if (params.fullScan) {
+      const oldestMs = parsePortalOrderTimeMs(params.oldestScannedTime);
+      const activeTracked = this.db
+        .prepare(
+          "SELECT portal_order_key, order_time FROM bigo_unconfirmed_reminders WHERE status IN ('tracking', 'maxed_out')"
+        )
+        .all() as Array<{ portal_order_key: string; order_time: string | null }>;
+
+      for (const row of activeTracked) {
+        if (seenUnconfirmedKeys.has(row.portal_order_key)) continue;
+        const rowMs = parsePortalOrderTimeMs(row.order_time);
+        if (oldestMs === null || (rowMs !== null && rowMs >= oldestMs)) {
+          const res = markCompletedStmt.run(nowIso, nowIso, row.portal_order_key);
+          completedCount += Number(res.changes ?? 0);
+        }
+      }
+    }
+
+    if (completedCount > 0) {
+      this.prunePendingQueueForClosedOrders();
+    }
+
+    // Determine which orders currently in `seenUnconfirmedKeys` are ACTUALLY DUE for reminder right now!
+    const pendingQueueRows = this.db
+      .prepare("SELECT group_id, portal_order_keys_json FROM bigo_unconfirmed_queue WHERE status = 'pending'")
+      .all() as Array<{ group_id: string; portal_order_keys_json: string }>;
+    const alreadyQueuedKeys = new Set<string>();
+    const alreadyQueuedGroups = new Set<string>();
+    for (const q of pendingQueueRows) {
+      alreadyQueuedGroups.add(q.group_id);
+      try {
+        for (const k of JSON.parse(q.portal_order_keys_json) as string[]) {
+          alreadyQueuedKeys.add(k);
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const withinQuiet = isWithinQuietHours(nowDate, cfg);
+    const trackingRows = this.db
+      .prepare("SELECT * FROM bigo_unconfirmed_reminders WHERE status = 'tracking'")
+      .all() as Record<string, unknown>[];
+
+    const dueKeys: string[] = [];
+    for (const row of trackingRows) {
+      const key = String(row.portal_order_key);
+      if (!seenUnconfirmedKeys.has(key)) continue;
+      if (alreadyQueuedKeys.has(key)) continue;
+
+      const groupId = row.group_id ? String(row.group_id) : null;
+      const zaloGroupId = row.zalo_group_id ? String(row.zalo_group_id) : null;
+      if (!groupId || !zaloGroupId) continue;
+      if (alreadyQueuedGroups.has(groupId)) continue;
+
+      const group = groupMap.get(groupId);
+      if (!group || !group.isActive) continue;
+
+      const isForced = Boolean(row.force_remind_requested_at);
+      if (!isForced) {
+        if (!cfg.enabled) continue;
+        if (!withinQuiet) continue;
+        if (!isCtvOrBeanGroupName(group.name)) continue;
+        if (excludedSet.has(group.id)) continue;
+
+        const reminderCount = Number(row.reminder_count ?? 0);
+        if (reminderCount >= cfg.maxReminders) continue;
+
+        if (reminderCount === 0) {
+          const firstSeenMs = new Date(String(row.first_seen_at)).getTime();
+          if (!Number.isFinite(firstSeenMs) || nowMs - firstSeenMs < cfg.firstDelayMinutes * 60_000) {
+            continue;
+          }
+        } else {
+          const lastRemMs = row.last_reminded_at ? new Date(String(row.last_reminded_at)).getTime() : 0;
+          if (!Number.isFinite(lastRemMs) || nowMs - lastRemMs < cfg.repeatIntervalMinutes * 60_000) {
+            continue;
+          }
+        }
+      }
+
+      dueKeys.push(key);
+    }
+
+    return {
+      trackedCount: trackingRows.length,
+      completedCount,
+      dueKeys,
+      withinQuietHours: withinQuiet,
+      reminderEnabled: cfg.enabled,
+    };
+  }
+
+  /**
+   * Phase 2 (Crop/Render Card PNGs & Enqueue Staggered Low-Priority Zalo Reminders):
+   * Groups due cards by Zalo group, crops real screenshot (with crisp sharp fallback if black/unavailable),
+   * stitches multiple cards for the same group vertically into ONE image, and queues for gentle 25-45s delivery!
+   */
+  public async dispatchCapturedUnconfirmedReminders(params: {
+    uploadsDir: string;
+    captures: Array<{
+      portalOrderKey: string;
+      screenshotBase64?: string | null;
+      cropRect?: BigoCardCropRect | null;
+      avatarBase64?: string | null;
+    }>;
+  }): Promise<{
+    queuedGroupsCount: number;
+    queuedOrdersCount: number;
+    items: BigoUnconfirmedQueueItem[];
+  }> {
+    const cfg = this.config.getBigoUnconfirmedReminderConfig();
+    const byGroup = new Map<
+      string,
+      {
+        groupId: string;
+        zaloGroupId: string;
+        groupName: string;
+        entries: Array<{
+          reminder: BigoUnconfirmedReminder;
+          capture: {
+            screenshotBase64?: string | null;
+            cropRect?: BigoCardCropRect | null;
+            avatarBase64?: string | null;
+          };
+        }>;
+      }
+    >();
+
+    for (const cap of params.captures) {
+      const key = String(cap.portalOrderKey || "").trim();
+      if (!key) continue;
+      const row = this.db
+        .prepare("SELECT * FROM bigo_unconfirmed_reminders WHERE portal_order_key = ? LIMIT 1")
+        .get(key) as Record<string, unknown> | undefined;
+      if (!row || String(row.status) !== "tracking") continue;
+      const reminder = this.mapUnconfirmedRow(row);
+      if (!reminder.groupId || !reminder.zaloGroupId) continue;
+
+      const bucket = byGroup.get(reminder.groupId) ?? {
+        groupId: reminder.groupId,
+        zaloGroupId: reminder.zaloGroupId,
+        groupName: reminder.groupName || reminder.groupId,
+        entries: [],
+      };
+      bucket.entries.push({ reminder, capture: cap });
+      byGroup.set(reminder.groupId, bucket);
+    }
+
+    const createdItems: BigoUnconfirmedQueueItem[] = [];
+    let queuedOrdersCount = 0;
+    const now = new Date().toISOString();
+
+    for (const bucket of byGroup.values()) {
+      // Skip if this group already has a pending reminder item waiting in queue
+      const dupPending = this.db
+        .prepare("SELECT 1 FROM bigo_unconfirmed_queue WHERE group_id = ? AND status = 'pending' LIMIT 1")
+        .get(bucket.groupId);
+      if (dupPending) continue;
+
+      const cardBuffers: Buffer[] = [];
+      const orderKeys: string[] = [];
+      for (const { reminder, capture } of bucket.entries) {
+        let cardPng = await cropBigoCardFromScreenshot({
+          screenshotBase64: capture.screenshotBase64,
+          cropRect: capture.cropRect,
+        });
+        if (!cardPng) {
+          cardPng = await renderBigoUnconfirmedCardPng({
+            bigoId: reminder.bigoId,
+            nickname: reminder.portalNickname,
+            beansAmount: reminder.beansAmount,
+            usdAmount: reminder.usdAmount,
+            orderTime: reminder.orderTime,
+            portalStatus: reminder.portalStatus,
+            avatarBase64: capture.avatarBase64,
+            avatarUrl: reminder.avatarUrl,
+          });
+        }
+        cardBuffers.push(cardPng);
+        orderKeys.push(reminder.portalOrderKey);
+      }
+
+      if (cardBuffers.length === 0) continue;
+      const composed = await composeAndSaveBigoReminderPng(cardBuffers, params.uploadsDir);
+      const id = crypto.randomUUID();
+
+      this.db.exec("BEGIN");
+      try {
+        this.db
+          .prepare(
+            `INSERT INTO bigo_unconfirmed_queue (
+              id, group_id, zalo_group_id, group_name, portal_order_keys_json,
+              message_text, attachment_path, status, attempts, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)`
+          )
+          .run(
+            id,
+            bucket.groupId,
+            bucket.zaloGroupId,
+            bucket.groupName,
+            JSON.stringify(orderKeys),
+            cfg.messageText,
+            composed.filePath,
+            now
+          );
+
+        const clearForceStmt = this.db.prepare(
+          `UPDATE bigo_unconfirmed_reminders
+           SET force_remind_requested_at = NULL, last_image_path = ?, updated_at = ?
+           WHERE portal_order_key = ?`
+        );
+        for (const k of orderKeys) {
+          clearForceStmt.run(composed.filePath, now, k);
+        }
+        this.db.exec("COMMIT");
+      } catch (err) {
+        this.db.exec("ROLLBACK");
+        throw err;
+      }
+
+      queuedOrdersCount += orderKeys.length;
+      createdItems.push({
+        id,
+        groupId: bucket.groupId,
+        zaloGroupId: bucket.zaloGroupId,
+        groupName: bucket.groupName,
+        portalOrderKeys: orderKeys,
+        messageText: cfg.messageText,
+        attachmentPath: composed.filePath,
+        status: "pending",
+        attempts: 0,
+        lastError: null,
+        createdAt: now,
+        sentAt: null,
+      });
+    }
+
+    if (createdItems.length > 0) {
+      this.notifyUnconfirmedQueueWaiters();
+    }
+
+    return {
+      queuedGroupsCount: createdItems.length,
+      queuedOrdersCount,
+      items: createdItems,
+    };
+  }
+
+  public getNextPendingUnconfirmedQueueItem(): BigoUnconfirmedQueueItem | null {
+    this.prunePendingQueueForClosedOrders();
+    const row = this.db
+      .prepare(
+        "SELECT * FROM bigo_unconfirmed_queue WHERE status = 'pending' ORDER BY created_at ASC LIMIT 1"
+      )
+      .get() as Record<string, unknown> | undefined;
+    if (!row) return null;
+    let keys: string[] = [];
+    try {
+      keys = JSON.parse(String(row.portal_order_keys_json || "[]")) as string[];
+    } catch {
+      keys = [];
+    }
+    return {
+      id: String(row.id),
+      groupId: String(row.group_id),
+      zaloGroupId: String(row.zalo_group_id),
+      groupName: String(row.group_name),
+      portalOrderKeys: keys,
+      messageText: String(row.message_text),
+      attachmentPath: row.attachment_path ? String(row.attachment_path) : null,
+      status: String(row.status) as BigoUnconfirmedQueueItem["status"],
+      attempts: Number(row.attempts ?? 0),
+      lastError: row.last_error ? String(row.last_error) : null,
+      createdAt: String(row.created_at),
+      sentAt: row.sent_at ? String(row.sent_at) : null,
+    };
+  }
+
+  public markUnconfirmedQueueItemSent(itemId: string): void {
+    const row = this.db
+      .prepare("SELECT * FROM bigo_unconfirmed_queue WHERE id = ? LIMIT 1")
+      .get(itemId) as Record<string, unknown> | undefined;
+    if (!row) return;
+    const now = new Date().toISOString();
+    const cfg = this.config.getBigoUnconfirmedReminderConfig();
+    let keys: string[] = [];
+    try {
+      keys = JSON.parse(String(row.portal_order_keys_json || "[]")) as string[];
+    } catch {
+      keys = [];
+    }
+
+    this.db.exec("BEGIN");
+    try {
+      this.db
+        .prepare(
+          "UPDATE bigo_unconfirmed_queue SET status = 'sent', attempts = attempts + 1, last_error = NULL, sent_at = ? WHERE id = ?"
+        )
+        .run(now, itemId);
+
+      const updateRem = this.db.prepare(
+        `UPDATE bigo_unconfirmed_reminders
+         SET reminder_count = reminder_count + 1,
+             last_reminded_at = ?,
+             last_image_path = COALESCE(?, last_image_path),
+             status = CASE WHEN reminder_count + 1 >= ? THEN 'maxed_out' ELSE status END,
+             updated_at = ?
+         WHERE portal_order_key = ? AND status = 'tracking'`
+      );
+      const imgPath = row.attachment_path ? String(row.attachment_path) : null;
+      for (const k of keys) {
+        updateRem.run(now, imgPath, cfg.maxReminders, now, k);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+
+    this.ledger.addLog(
+      "info",
+      "bigo.unconfirmed_reminded",
+      `Đã gửi ảnh nhắc xác nhận ${keys.length} đơn rút đậu vào nhóm "${String(row.group_name)}"`,
+      String(row.group_id)
+    );
+  }
+
+  public markUnconfirmedQueueItemFailed(itemId: string, errorMessage: string): { permanentFail: boolean } {
+    const row = this.db
+      .prepare("SELECT attempts, group_id, group_name FROM bigo_unconfirmed_queue WHERE id = ? LIMIT 1")
+      .get(itemId) as { attempts: number; group_id: string; group_name: string } | undefined;
+    if (!row) return { permanentFail: true };
+
+    const nextAttempts = Number(row.attempts ?? 0) + 1;
+    const permanentFail = nextAttempts >= 2;
+    this.db
+      .prepare("UPDATE bigo_unconfirmed_queue SET attempts = ?, status = ?, last_error = ? WHERE id = ?")
+      .run(nextAttempts, permanentFail ? "failed" : "pending", errorMessage.slice(0, 300), itemId);
+
+    if (permanentFail) {
+      this.ledger.addLog(
+        "warn",
+        "bigo.unconfirmed_remind_failed",
+        `Không gửi được ảnh nhắc xác nhận vào nhóm "${row.group_name}": ${errorMessage}`,
+        row.group_id
+      );
+    }
+    return { permanentFail };
+  }
+
+  public formatUnconfirmedSummaryForAdmin(): string {
+    const cfg = this.config.getBigoUnconfirmedReminderConfig();
+    const active = this.listUnconfirmedReminders({ status: ["tracking", "maxed_out"], limit: 40 });
+    const statusHeader = cfg.enabled ? "🟢 Đang BẬT tự động nhắc" : "⏸️ Đang TẮT tự động nhắc";
+    if (active.length === 0) {
+      return `✅ Hiện không có đơn Bigo nào đang treo "Hóa đơn chưa được xác nhận".\n${statusHeader} (lần 1 sau ${cfg.firstDelayMinutes}p, lặp ${cfg.repeatIntervalMinutes}p, tối đa ${cfg.maxReminders} lần).`;
+    }
+
+    const lines = [
+      `🔔 ĐƠN BIGO CHƯA ĐƯỢC XÁC NHẬN (${active.length} đơn)`,
+      `${statusHeader} • ${String(cfg.quietStartHour).padStart(2, "0")}:00–${String(cfg.quietEndHour).padStart(2, "0")}:${String(cfg.quietEndMinute).padStart(2, "0")}`,
+      "━━━━━━━━━━━━━━━━━━━━",
+    ];
+    for (let i = 0; i < Math.min(25, active.length); i++) {
+      const r = active[i];
+      const grp = r.groupName ? `[${r.groupName}]` : "[Chưa khớp nhóm trong sổ]";
+      const remLabel =
+        r.status === "maxed_out"
+          ? `đã nhắc đủ ${r.reminderCount}/${cfg.maxReminders}`
+          : `nhắc ${r.reminderCount}/${cfg.maxReminders}`;
+      lines.push(
+        `${i + 1}. ${r.bigoId}${r.portalNickname ? ` (${r.portalNickname})` : ""} — $${formatUsdAmount(r.usdAmount)} • ${r.orderTime || "?"} • ${grp} (${remLabel})`
+      );
+    }
+    if (active.length > 25) {
+      lines.push(`... và ${active.length - 25} đơn khác (xem đầy đủ trên Web Dashboard → Bigo).`);
+    }
+    return lines.join("\n");
   }
 }

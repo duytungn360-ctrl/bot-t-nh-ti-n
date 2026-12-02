@@ -58,7 +58,7 @@ app.use(
     allowedHeaders: ["Content-Type", "X-Bridge-Token"],
   })
 );
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "12mb" }));
 app.use("/uploads", express.static(uploadsDir));
 app.use(
   "/api",
@@ -70,6 +70,7 @@ app.use(
     zaloBot,
     bcms,
     bigo,
+    uploadsDir,
   })
 );
 

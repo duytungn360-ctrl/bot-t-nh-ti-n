@@ -38,7 +38,9 @@ export type ParsedCtvCommand =
   | { type: "undo" }
   | { type: "approve_bcms_order"; requestId: string | null; rateOverride: number | null }
   | { type: "approve_bill"; code: string }
-  | { type: "cancel_code"; code: string };
+  | { type: "cancel_code"; code: string }
+  | { type: "check_bigo_unconfirmed" }
+  | { type: "toggle_bigo_unconfirmed_reminder"; enabled: boolean };
 
 export interface MentionSpan {
   pos: number;
@@ -191,7 +193,7 @@ export function parsePoUsdAmount(token: string): number | null {
 }
 
 const KNOWN_COMMAND_START =
-  /(?:^|\s)(\/?(?:add\s*kc|\+\s*kc|ban\s*kc|them\s*kc|tru\s*kc|-\s*kc|hoan\s*kc|sub\s*kc|add\s*po|\+\s*po|nhap\s*po|them\s*po|tru\s*po|-\s*po|sub\s*po|chuyen(?:\s+noi\s+bo)?|set\s*rate\s+(?:kc|dau|thu|po|tik|tick)|rate\s+(?:kc|dau|thu|po|tik|tick)|ck|nhan(?:\s*tien)?|cong(?:\s*tien)?|tra(?:\s*tien)?|tru\s*tien|no\s*them|set\s*no|no\s*cu|set\s*du|check\s*no|cong\s*no|xem\s*no|so\s*du|lich\s*su|ls|chot\s*ngay|chot\s*so|bao\s*cao|undo|hoan\s*tac|duyet|ok|huy|xoa|bat(?:\s*bot)?|tat(?:\s*bot)?|help|lenh|huong\s*dan)(?:\s|$)|\/?(?:du|no)\s+[+-]?\d|\/?no$|[+-]\s*\d)/i;
+  /(?:^|\s)(\/?(?:add\s*kc|\+\s*kc|ban\s*kc|them\s*kc|tru\s*kc|-\s*kc|hoan\s*kc|sub\s*kc|add\s*po|\+\s*po|nhap\s*po|them\s*po|tru\s*po|-\s*po|sub\s*po|chuyen(?:\s+noi\s+bo)?|set\s*rate\s+(?:kc|dau|thu|po|tik|tick)|rate\s+(?:kc|dau|thu|po|tik|tick)|check\s+chua|kiem\s*tra\s+chua|hoa\s+don\s+chua|don\s+chua|bat\s+nhac|tat\s+nhac|ck|nhan(?:\s*tien)?|cong(?:\s*tien)?|tra(?:\s*tien)?|tru\s*tien|no\s*them|set\s*no|no\s*cu|set\s*du|check\s*no|cong\s*no|xem\s*no|so\s*du|lich\s*su|ls|chot\s*ngay|chot\s*so|bao\s*cao|undo|hoan\s*tac|duyet|ok|huy|xoa|bat(?:\s*bot)?|tat(?:\s*bot)?|help|lenh|huong\s*dan)(?:\s|$)|\/?(?:du|no)\s+[+-]?\d|\/?no$|[+-]\s*\d)/i;
 
 /**
  * Checks whether the message explicitly @mentions the bot.
@@ -478,6 +480,19 @@ export function parseCtvCommand(
   //       - "credit" (nhập xu đầu mối, VD "✅ Nạp Tik 277"): Khách nhắn Tik\n10k -> + tiền (Dư), ADM CK -> - tiền
   //       - "debit"  (nạp xu cho khách, mặc định CTV & 🫘):  Chỉ ADM nhắn Tik\n10k -> - tiền (khách nợ thêm)
   if (botMentioned) {
+    if (
+      /^(?:(?:check|kiem\s*tra|xem|don)\s+)?(?:hoa\s+don\s+)?chua\s+(?:duoc\s+)?xac\s+nhan$/.test(
+        lower
+      )
+    ) {
+      return { type: "check_bigo_unconfirmed" };
+    }
+    if (/^(?:bat|on)\s+nhac\s+(?:xac\s+nhan|bigo)$/.test(lower)) {
+      return { type: "toggle_bigo_unconfirmed_reminder", enabled: true };
+    }
+    if (/^(?:tat|off)\s+nhac\s+(?:xac\s+nhan|bigo)$/.test(lower)) {
+      return { type: "toggle_bigo_unconfirmed_reminder", enabled: false };
+    }
     if (
       /^(?:(?:set|cai)\s+)?(?:che\s+do\s+)?(?:tic?k\s+(?:nhap|kieu\s*1|khach|duong|cong|credit)|nhap\s+tic?k)$/.test(
         lower
