@@ -9,7 +9,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.15";
+  const SCRIPT_VERSION = "2.8.16";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -97,6 +97,9 @@
   const IDLE_BEFORE_FOLLOWUP_RELOAD_MS = 45_000;
   const STALE_BEFORE_FOLLOWUP_RELOAD_MS = 2.5 * 60_000;
   const FOLLOWUP_COOLDOWN_MS = 60 * 60_000;
+  const DEFAULT_AUTO_FOLLOWUP_SINCE = "2026-12-02 20:36:00";
+  let serverAutoFollowUpSinceStr = DEFAULT_AUTO_FOLLOWUP_SINCE;
+  let serverClaimedFollowUpKeys = new Set(); // permanently claimed keys from SQLite (survives F5 & VPS reboots!)
   const locallyAttemptedFollowUpKeys = new Map(); // portalOrderKey -> attemptedAtMs
   const orderQueue = [];
   const handledOrderIds = new Map(); // orderId -> addedAtMs (auto-recovers if stuck >3m!)
@@ -1341,6 +1344,19 @@
 
   // ==================== AUTO FOLLOW-UP FOR "Chờ đánh giá chính thức" ====================
 
+  function isCardEligibleForAutoFollowUp(card) {
+    if (!card || !card.portalOrderKey) return false;
+    if (!isPortalStatusOfficialReviewText(card.portalStatus)) return false;
+    if (serverClaimedFollowUpKeys.has(card.portalOrderKey)) return false;
+    if (isLocallyFollowUpCoolingDown(card.portalOrderKey)) return false;
+    const cardMs = parsePortalDateMs(card.orderTime);
+    const cutoffMs = parsePortalDateMs(serverAutoFollowUpSinceStr || DEFAULT_AUTO_FOLLOWUP_SINCE);
+    // STRICT cutoff: ONLY process brand-new orders >= autoFollowUpSince (NEVER touch old orders!)
+    if (cardMs === null || cutoffMs === null) return false;
+    if (cardMs < cutoffMs) return false;
+    return true;
+  }
+
   function findFollowUpPrimaryButton() {
     const candidates = Array.from(
       document.querySelectorAll(
@@ -1349,11 +1365,31 @@
     );
     return (
       candidates.find((el) => {
+        if (el.classList?.contains("inactive")) return false;
         const t = normalizeStatusText(el.textContent || "");
         return (
           t.includes("tu minh theo doi") ||
           t.includes("follow up by myself") ||
           t.includes("follow myself")
+        );
+      }) || null
+    );
+  }
+
+  function findAlreadyClaimedButton() {
+    const candidates = Array.from(
+      document.querySelectorAll(
+        "footer a.common-button.inactive, .buttons-container a.common-button.inactive, footer button.common-button.inactive, .buttons-container a.common-button"
+      )
+    );
+    return (
+      candidates.find((el) => {
+        const t = normalizeStatusText(el.textContent || "").trim();
+        return (
+          t.includes("da nhan don dat") ||
+          t.includes("da nhan don") ||
+          (el.classList?.contains("inactive") &&
+            (t.includes("received") || t.includes("accepted") || t.includes("claimed")))
         );
       }) || null
     );
@@ -1485,11 +1521,12 @@
       );
       actionLink.click();
 
-      // Wait for detail route + "Từ mình theo dõi" primary button
+      // Wait for detail route + either "Từ mình theo dõi" OR already-claimed "Đã nhận đơn đặt"
       await waitForCondition(
         () =>
           shouldYield() ||
-          (isOnWithdrawOrderDetailRoute() && Boolean(findFollowUpPrimaryButton())),
+          (isOnWithdrawOrderDetailRoute() &&
+            (Boolean(findFollowUpPrimaryButton()) || Boolean(findAlreadyClaimedButton()))),
         6000,
         60
       );
@@ -1518,8 +1555,26 @@
         return { status: "aborted" };
       }
 
+      // Check if order was ALREADY claimed manually (shows inactive "Đã nhận đơn đặt" while list still says "Chờ đánh giá chính thức")
+      if (findAlreadyClaimedButton()) {
+        serverClaimedFollowUpKeys.add(card.portalOrderKey);
+        locallyAttemptedFollowUpKeys.set(card.portalOrderKey, Date.now());
+        void callApi("/api/bigo/auto-followup/log", "POST", {
+          bigoId: card.bigoId,
+          usdAmount: card.usdAmount,
+          beansAmount: card.beansAmount,
+          orderTime: card.orderTime,
+          portalOrderKey: card.portalOrderKey,
+          portalNickname: card.nickname,
+          succeeded: true,
+          alreadyClaimed: true,
+        });
+        return { status: "already_claimed" };
+      }
+
       // Safety check: ONLY proceed if detail page STILL shows "Chờ đánh giá chính thức"
       if (!isDetailPageStillOfficialReview()) {
+        serverClaimedFollowUpKeys.add(card.portalOrderKey);
         locallyAttemptedFollowUpKeys.set(card.portalOrderKey, Date.now());
         return { status: "already_changed" };
       }
@@ -1576,11 +1631,15 @@
 
       confirmBtn.click();
       confirmClicked = true;
+      serverClaimedFollowUpKeys.add(card.portalOrderKey);
       locallyAttemptedFollowUpKeys.set(card.portalOrderKey, Date.now());
 
-      // Wait cleanly for confirmation modal to close (API request sent!)
+      // Wait cleanly for confirmation modal to close & button to flip to "Đã nhận đơn đặt"
       await waitForCondition(
-        () => !document.querySelector(".withdraw-follow-confirm") || shouldYield(),
+        () =>
+          (!document.querySelector(".withdraw-follow-confirm") &&
+            (Boolean(findAlreadyClaimedButton()) || !isOnWithdrawOrderDetailRoute())) ||
+          shouldYield(),
         5000,
         70
       );
@@ -1643,11 +1702,7 @@
       for (let i = 0; i < maxPerPass; i++) {
         if (shouldYield() || !isOnWithdrawOrderListRoute()) break;
         const cards = parseWithdrawCards();
-        const nextCard = cards.find(
-          (c) =>
-            isPortalStatusOfficialReviewText(c.portalStatus) &&
-            !isLocallyFollowUpCoolingDown(c.portalOrderKey)
-        );
+        const nextCard = cards.find((c) => isCardEligibleForAutoFollowUp(c));
         if (!nextCard) break;
 
         const res = await performOfficialReviewFollowUpOnCard(nextCard, shouldYield);
@@ -1749,11 +1804,7 @@
           });
         } else if (isPortalStatusCompletedText(c.portalStatus)) {
           completedKeys.push(c.portalOrderKey);
-        } else if (
-          autoFollowUpEnabled &&
-          isPortalStatusOfficialReviewText(c.portalStatus) &&
-          !isLocallyFollowUpCoolingDown(c.portalOrderKey)
-        ) {
+        } else if (autoFollowUpEnabled && isCardEligibleForAutoFollowUp(c)) {
           officialReviewKeys.push(c.portalOrderKey);
         }
       }
@@ -2015,6 +2066,14 @@
       !officialReviewInFlight
     ) {
       const hint = res.data?.unconfirmedScanHint;
+      if (typeof hint?.autoFollowUpSince === "string" && hint.autoFollowUpSince.trim()) {
+        serverAutoFollowUpSinceStr = hint.autoFollowUpSince.trim();
+      }
+      if (Array.isArray(hint?.claimedFollowUpKeys)) {
+        for (const k of hint.claimedFollowUpKeys) {
+          if (k) serverClaimedFollowUpKeys.add(String(k));
+        }
+      }
       const autoFollowUpEnabled = hint?.autoFollowUpOfficialReview !== false;
       const includePrevMonth = Boolean(hint?.hasPrevMonthPending || new Date().getDate() <= 7);
 
@@ -2029,18 +2088,16 @@
         return;
       }
 
-      // Priority 2 (Fast Idle): Claim any visible "Chờ đánh giá chính thức" order immediately via
-      // "Từ mình theo dõi" -> "Xác nhận" (zero reload cost, yields in <50ms if a withdrawal bill arrives!)
+      // Priority 2 (Fast Idle): Claim any eligible NEW "Chờ đánh giá chính thức" order immediately via
+      // "Từ mình theo dõi" -> "Xác nhận" (strictly >= autoFollowUpSince, skips all claimed/old orders!)
       if (
         autoFollowUpEnabled &&
         isOnWithdrawOrderListRoute() &&
         !location.hash.toLowerCase().includes("#/login") &&
         Date.now() - lastVerifyActivityMs >= IDLE_BEFORE_FOLLOWUP_MS
       ) {
-        const visibleOfficialCards = parseWithdrawCards().filter(
-          (c) =>
-            isPortalStatusOfficialReviewText(c.portalStatus) &&
-            !isLocallyFollowUpCoolingDown(c.portalOrderKey)
+        const visibleOfficialCards = parseWithdrawCards().filter((c) =>
+          isCardEligibleForAutoFollowUp(c)
         );
         if (visibleOfficialCards.length > 0) {
           void runOfficialReviewFollowUpPass({ maxPerPass: 5 });

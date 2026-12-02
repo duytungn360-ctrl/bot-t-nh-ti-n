@@ -5787,35 +5787,72 @@ test("Bigo official-review auto-follow-up config, Owner toggle, and audit loggin
       kcRate: 465,
     });
 
-    // Default ON
+    // Default ON with cutoff watermark "2026-12-02 20:36:00"
     assert.equal(config.getBigoUnconfirmedReminderConfig().autoFollowUpOfficialReview, true);
+    assert.equal(config.getBigoUnconfirmedReminderConfig().autoFollowUpSince, "2026-12-02 20:36:00");
     assert.equal(bigo.getUnconfirmedScanHint().autoFollowUpOfficialReview, true);
+    assert.equal(bigo.getUnconfirmedScanHint().autoFollowUpSince, "2026-12-02 20:36:00");
+    assert.deepEqual(bigo.getUnconfirmedScanHint().claimedFollowUpKeys, []);
     assert.equal(bigo.getUnconfirmedScanHint().lastAutoFollowUpAt, null);
 
-    // Audit logging (success + failure)
+    // Audit logging (success + alreadyClaimed "Đã nhận đơn đặt" + failure) & persistent SQLite claim dedup
     bigo.recordAutoFollowUpResult({
-      bigoId: "Ws7979",
+      bigoId: "NewIdol1",
       usdAmount: 139,
       beansAmount: 29190,
-      orderTime: "2026-12-02 19:57:04",
-      portalOrderKey: "ws7979|139.00|2026-12-02 19:57:04",
-      portalNickname: "Ws7979",
+      orderTime: "2026-12-02 20:45:00",
+      portalOrderKey: "newidol1|139.00|2026-12-02 20:45:00",
+      portalNickname: "NewIdol1",
       succeeded: true,
     });
     assert.ok(bigo.getUnconfirmedScanHint().lastAutoFollowUpAt);
+    assert.ok(
+      bigo.getUnconfirmedScanHint().claimedFollowUpKeys.includes("newidol1|139.00|2026-12-02 20:45:00")
+    );
+
+    bigo.recordAutoFollowUpResult({
+      bigoId: "ManualIdol2",
+      usdAmount: 80,
+      orderTime: "2026-12-02 20:50:00",
+      portalOrderKey: "manualidol2|80.00|2026-12-02 20:50:00",
+      succeeded: true,
+      alreadyClaimed: true,
+    });
+    assert.ok(
+      bigo
+        .getUnconfirmedScanHint()
+        .claimedFollowUpKeys.includes("manualidol2|80.00|2026-12-02 20:50:00")
+    );
 
     bigo.recordAutoFollowUpResult({
       bigoId: "TestErr1",
       usdAmount: 50,
+      orderTime: "2026-12-02 20:55:00",
+      portalOrderKey: "testerr1|50.00|2026-12-02 20:55:00",
       succeeded: false,
       detail: "Không thấy hộp thoại Xác nhận",
     });
+    assert.equal(
+      bigo
+        .getUnconfirmedScanHint()
+        .claimedFollowUpKeys.includes("testerr1|50.00|2026-12-02 20:55:00"),
+      false
+    );
 
     const logs = ledger.listLogs(10);
-    assert.ok(logs.some((l) => l.event === "bigo.auto_followup_done" && l.message.includes("Ws7979")));
+    assert.ok(logs.some((l) => l.event === "bigo.auto_followup_done" && l.message.includes("NewIdol1")));
+    assert.ok(
+      logs.some(
+        (l) => l.event === "bigo.auto_followup_already_claimed" && l.message.includes("ManualIdol2")
+      )
+    );
     assert.ok(
       logs.some((l) => l.event === "bigo.auto_followup_failed" && l.message.includes("TestErr1"))
     );
+
+    // Updating cutoff timestamp cleanly persists
+    config.updateBigoUnconfirmedReminderConfig({ autoFollowUpSince: "2026-12-03 00:00:00" });
+    assert.equal(bigo.getUnconfirmedScanHint().autoFollowUpSince, "2026-12-03 00:00:00");
 
     // Non-owner CANNOT toggle auto-follow-up
     const denied = await processor.handleTextMessage({

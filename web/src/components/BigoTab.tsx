@@ -99,6 +99,7 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
   // Unconfirmed order auto-reminder & official-review auto-follow-up settings
   const [remEnabled, setRemEnabled] = useState(true);
   const [remAutoFollowUp, setRemAutoFollowUp] = useState(true);
+  const [remAutoFollowUpSince, setRemAutoFollowUpSince] = useState("2026-12-02 20:36:00");
   const [remFirstDelay, setRemFirstDelay] = useState("120");
   const [remRepeatInterval, setRemRepeatInterval] = useState("360");
   const [remMaxCount, setRemMaxCount] = useState("3");
@@ -146,6 +147,9 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
           lastSyncedRemKeyRef.current = remKey;
           setRemEnabled(res.unconfirmedReminderConfig.enabled);
           setRemAutoFollowUp(res.unconfirmedReminderConfig.autoFollowUpOfficialReview !== false);
+          if (res.unconfirmedReminderConfig.autoFollowUpSince) {
+            setRemAutoFollowUpSince(res.unconfirmedReminderConfig.autoFollowUpSince);
+          }
           setRemFirstDelay(String(res.unconfirmedReminderConfig.firstDelayMinutes));
           setRemRepeatInterval(String(res.unconfirmedReminderConfig.repeatIntervalMinutes));
           setRemMaxCount(String(res.unconfirmedReminderConfig.maxReminders));
@@ -387,6 +391,7 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
       await api.updateBigoUnconfirmedConfig({
         enabled: remEnabled,
         autoFollowUpOfficialReview: remAutoFollowUp,
+        autoFollowUpSince: remAutoFollowUpSince.trim() || undefined,
         firstDelayMinutes: Math.round(firstMin),
         repeatIntervalMinutes: Math.round(repeatMin),
         maxReminders: Math.round(maxCnt),
@@ -951,24 +956,49 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
 
         <form onSubmit={handleSaveUnconfirmedConfig} className="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-12">
           <div className="flex flex-col gap-2 lg:col-span-12">
-            <div className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2">
-              <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-amber-950">
-                <input
-                  type="checkbox"
-                  checked={remAutoFollowUp}
-                  onChange={(e) => {
-                    remDirtyRef.current = true;
-                    setRemAutoFollowUp(e.target.checked);
-                  }}
-                  className="h-4 w-4 rounded border-amber-300 text-amber-600 focus:ring-amber-500"
-                />
-                Tự bấm &ldquo;Từ mình theo dõi → Xác nhận&rdquo; với mọi đơn &ldquo;Chờ đánh giá chính thức&rdquo; trên bigo.tv
-              </label>
-              {data?.unconfirmedScanHint?.lastAutoFollowUpAt && (
-                <span className="text-[11px] text-amber-700">
-                  Bấm gần nhất: {formatDateTime(data.unconfirmedScanHint.lastAutoFollowUpAt)}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2">
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-amber-950">
+                  <input
+                    type="checkbox"
+                    checked={remAutoFollowUp}
+                    onChange={(e) => {
+                      remDirtyRef.current = true;
+                      setRemAutoFollowUp(e.target.checked);
+                    }}
+                    className="h-4 w-4 rounded border-amber-300 text-amber-600 focus:ring-amber-500"
+                  />
+                  Tự bấm &ldquo;Từ mình theo dõi → Xác nhận&rdquo; với đơn &ldquo;Chờ đánh giá chính thức&rdquo;
+                </label>
+                <span className="rounded-md bg-white/80 px-2 py-0.5 text-[11px] font-medium text-amber-900">
+                  Chỉ đơn mới từ: <b>{remAutoFollowUpSince}</b>
                 </span>
-              )}
+                {data?.unconfirmedScanHint?.lastAutoFollowUpAt && (
+                  <span className="text-[11px] text-amber-700">
+                    Bấm gần nhất: {formatDateTime(data.unconfirmedScanHint.lastAutoFollowUpAt)}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const nowVn = new Intl.DateTimeFormat("sv-SE", {
+                    timeZone: "Asia/Ho_Chi_Minh",
+                    year: "numeric",
+                    month: "2-digit",
+                    day: "2-digit",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                    second: "2-digit",
+                    hour12: false,
+                  }).format(new Date());
+                  remDirtyRef.current = true;
+                  setRemAutoFollowUpSince(nowVn);
+                }}
+                className="rounded-lg border border-amber-300 bg-white px-2 py-1 text-[11px] font-semibold text-amber-800 hover:bg-amber-100"
+              >
+                Đặt mốc từ bây giờ
+              </button>
             </div>
 
             <div className="flex flex-wrap items-center gap-3">

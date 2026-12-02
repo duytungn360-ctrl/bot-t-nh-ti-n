@@ -31,6 +31,7 @@ const KEY_VIETQR_DEFAULT_NOTE = "vietqr_default_note";
 export const DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG: BigoUnconfirmedReminderConfig = {
   enabled: true,
   autoFollowUpOfficialReview: true,
+  autoFollowUpSince: "2026-12-02 20:36:00",
   firstDelayMinutes: 120,
   repeatIntervalMinutes: 360,
   maxReminders: 3,
@@ -322,6 +323,13 @@ export class ConfigService {
           typeof p.autoFollowUpOfficialReview === "boolean"
             ? p.autoFollowUpOfficialReview
             : DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG.autoFollowUpOfficialReview,
+        autoFollowUpSince:
+          typeof p.autoFollowUpSince === "string" &&
+          /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?$/.test(p.autoFollowUpSince.trim())
+            ? p.autoFollowUpSince.trim().length === 16
+              ? `${p.autoFollowUpSince.trim()}:00`
+              : p.autoFollowUpSince.trim()
+            : DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG.autoFollowUpSince,
         firstDelayMinutes:
           Number.isFinite(firstDelay) && firstDelay >= 10 && firstDelay <= 1440
             ? Math.round(firstDelay)
@@ -369,6 +377,13 @@ export class ConfigService {
         patch.autoFollowUpOfficialReview !== undefined
           ? Boolean(patch.autoFollowUpOfficialReview)
           : cur.autoFollowUpOfficialReview,
+      autoFollowUpSince:
+        typeof patch.autoFollowUpSince === "string" &&
+        /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?$/.test(patch.autoFollowUpSince.trim())
+          ? patch.autoFollowUpSince.trim().length === 16
+            ? `${patch.autoFollowUpSince.trim()}:00`
+            : patch.autoFollowUpSince.trim()
+          : cur.autoFollowUpSince,
       firstDelayMinutes:
         patch.firstDelayMinutes !== undefined && Number.isFinite(patch.firstDelayMinutes)
           ? Math.min(1440, Math.max(10, Math.round(patch.firstDelayMinutes)))

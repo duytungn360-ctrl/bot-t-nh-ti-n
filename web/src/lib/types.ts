@@ -97,6 +97,7 @@ export interface BigoUnconfirmedReminder {
 export interface BigoUnconfirmedReminderConfig {
   enabled: boolean;
   autoFollowUpOfficialReview: boolean;
+  autoFollowUpSince?: string;
   firstDelayMinutes: number;
   repeatIntervalMinutes: number;
   maxReminders: number;
@@ -128,6 +129,8 @@ export interface BigoDashboardData {
   unconfirmedScanHint?: {
     reminderEnabled: boolean;
     autoFollowUpOfficialReview?: boolean;
+    autoFollowUpSince?: string;
+    claimedFollowUpKeys?: string[];
     withinQuietHours: boolean;
     hasForceRequests: boolean;
     manualScanRequested: boolean;

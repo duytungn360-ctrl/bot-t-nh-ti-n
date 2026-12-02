@@ -1727,14 +1727,54 @@ export class BigoService {
     portalOrderKey?: string | null;
     portalNickname?: string | null;
     succeeded: boolean;
+    alreadyClaimed?: boolean;
     detail?: string | null;
   }): void {
     const cleanId = String(params.bigoId || "").trim();
     const usd = Number(params.usdAmount || 0);
     const timePart = params.orderTime?.trim() ? ` • ${params.orderTime.trim()}` : "";
     const nickPart = params.portalNickname?.trim() ? ` (${params.portalNickname.trim()})` : "";
+    const key =
+      params.portalOrderKey?.trim() ||
+      buildBigoPortalOrderKey({
+        bigoId: cleanId,
+        usdAmount: usd,
+        orderTime: params.orderTime,
+        beansAmount: params.beansAmount,
+      });
+    const nowIso = new Date().toISOString();
+
+    if (params.alreadyClaimed) {
+      if (key) {
+        this.db
+          .prepare(
+            `INSERT INTO bigo_official_review_claims (
+              portal_order_key, bigo_id, usd_amount, order_time, status, claimed_at
+            ) VALUES (?, ?, ?, ?, 'already_claimed', ?)
+            ON CONFLICT(portal_order_key) DO UPDATE SET status = 'already_claimed', claimed_at = excluded.claimed_at`
+          )
+          .run(key, cleanId, usd, params.orderTime?.trim() || null, nowIso);
+      }
+      this.ledger.addLog(
+        "info",
+        "bigo.auto_followup_already_claimed",
+        `Đơn Chờ đánh giá chính thức đã được nhận trước đó ("Đã nhận đơn đặt"): ${cleanId}${nickPart} — $${formatUsdAmount(usd)}${timePart} (bỏ qua vĩnh viễn)`
+      );
+      return;
+    }
+
     if (params.succeeded) {
       this.lastAutoFollowUpAtMs = Date.now();
+      if (key) {
+        this.db
+          .prepare(
+            `INSERT INTO bigo_official_review_claims (
+              portal_order_key, bigo_id, usd_amount, order_time, status, claimed_at
+            ) VALUES (?, ?, ?, ?, 'claimed', ?)
+            ON CONFLICT(portal_order_key) DO UPDATE SET status = 'claimed', claimed_at = excluded.claimed_at`
+          )
+          .run(key, cleanId, usd, params.orderTime?.trim() || null, nowIso);
+      }
       this.ledger.addLog(
         "info",
         "bigo.auto_followup_done",
@@ -1749,9 +1789,24 @@ export class BigoService {
     }
   }
 
+  public listClaimedFollowUpKeys(days = 45): string[] {
+    const cutoffIso = new Date(Date.now() - days * 24 * 60 * 60_000).toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT portal_order_key FROM bigo_official_review_claims
+         WHERE claimed_at >= ?
+         ORDER BY claimed_at DESC
+         LIMIT 500`
+      )
+      .all(cutoffIso) as Array<{ portal_order_key: string }>;
+    return rows.map((r) => r.portal_order_key);
+  }
+
   public getUnconfirmedScanHint(nowDate = new Date()): {
     reminderEnabled: boolean;
     autoFollowUpOfficialReview: boolean;
+    autoFollowUpSince: string;
+    claimedFollowUpKeys: string[];
     withinQuietHours: boolean;
     hasForceRequests: boolean;
     manualScanRequested: boolean;
@@ -1785,6 +1840,8 @@ export class BigoService {
     return {
       reminderEnabled: cfg.enabled,
       autoFollowUpOfficialReview: cfg.autoFollowUpOfficialReview,
+      autoFollowUpSince: cfg.autoFollowUpSince,
+      claimedFollowUpKeys: this.listClaimedFollowUpKeys(45),
       withinQuietHours: isWithinQuietHours(nowDate, cfg),
       hasForceRequests: Number(forceRow?.cnt ?? 0) > 0,
       manualScanRequested,

@@ -48,6 +48,7 @@ export interface BigoUnconfirmedReminder {
 export interface BigoUnconfirmedReminderConfig {
   enabled: boolean;
   autoFollowUpOfficialReview: boolean;
+  autoFollowUpSince: string;
   firstDelayMinutes: number;
   repeatIntervalMinutes: number;
   maxReminders: number;

@@ -1132,6 +1132,10 @@ export function createApiRouter(deps: {
       const schema = z.object({
         enabled: z.boolean().optional(),
         autoFollowUpOfficialReview: z.boolean().optional(),
+        autoFollowUpSince: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?$/)
+          .optional(),
         firstDelayMinutes: z.number().min(10).max(1440).optional(),
         repeatIntervalMinutes: z.number().min(30).max(4320).optional(),
         maxReminders: z.number().min(1).max(10).optional(),
@@ -1413,6 +1417,7 @@ export function createApiRouter(deps: {
         portalOrderKey: z.string().nullable().optional(),
         portalNickname: z.string().nullable().optional(),
         succeeded: z.boolean(),
+        alreadyClaimed: z.boolean().optional(),
         detail: z.string().max(300).nullable().optional(),
       });
       const body = schema.parse(req.body);

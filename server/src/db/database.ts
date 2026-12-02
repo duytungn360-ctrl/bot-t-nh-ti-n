@@ -330,6 +330,16 @@ export class AppDatabase {
         sent_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_bigo_unconf_queue_status ON bigo_unconfirmed_queue(status, created_at ASC);
+
+      CREATE TABLE IF NOT EXISTS bigo_official_review_claims (
+        portal_order_key TEXT PRIMARY KEY,
+        bigo_id TEXT NOT NULL,
+        usd_amount REAL NOT NULL DEFAULT 0,
+        order_time TEXT,
+        status TEXT NOT NULL DEFAULT 'claimed',
+        claimed_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_bigo_claims_time ON bigo_official_review_claims(claimed_at DESC);
     `);
 
     // Safe forward migration for existing DB files
