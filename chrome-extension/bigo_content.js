@@ -7,7 +7,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.12";
+  const SCRIPT_VERSION = "2.8.13";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -88,6 +88,7 @@
   let lastUnconfirmedSweepAtMs = 0;
   const UNCONFIRMED_SWEEP_INTERVAL_MS = 15 * 60_000;
   const IDLE_AFTER_BILL_MS = 60_000;
+  const STALE_BEFORE_UNCONF_SWEEP_MS = 3 * 60_000;
   const orderQueue = [];
   const handledOrderIds = new Map(); // orderId -> addedAtMs (auto-recovers if stuck >3m!)
 
@@ -900,7 +901,7 @@
     // Preempt any running low-priority unconfirmed reminder sweep IMMEDIATELY!
     if (unconfirmedSweepInFlight) {
       unconfirmedSweepAbort = true;
-      await waitForCondition(() => !unconfirmedSweepInFlight, 600, 20);
+      await waitForCondition(() => !unconfirmedSweepInFlight, 1500, 20);
     }
     collapsed = false;
     render();
@@ -1011,11 +1012,22 @@
     return !shouldAbort();
   }
 
-  async function runUnconfirmedBackgroundSweep({ forced = false } = {}) {
+  async function runUnconfirmedBackgroundSweep({ forced = false, skipReload = false } = {}) {
     if (unconfirmedSweepInFlight || verifyInFlight || orderQueue.length > 0) return;
     if (location.hash.toLowerCase().includes("#/login")) return;
     if (!location.hash.includes("withdrawOrderList")) return;
     if (!forced && Date.now() - lastVerifyActivityMs < IDLE_AFTER_BILL_MS) return;
+
+    // Smart idle F5: if bigo.tv hasn't been refreshed for >= 3 min, perform ONE clean reload first
+    // so statuses ("Hóa đơn chưa được xác nhận" / "Đơn hàng đã hoàn tất") are 100% live from Bigo's server
+    // AND Chrome tab RAM stays lean 24/7. If a withdrawal bill arrives mid-reload, pollOnce() handles it FIRST!
+    if (!skipReload && Date.now() - pageLoadedAtMs >= STALE_BEFORE_UNCONF_SWEEP_MS) {
+      const tok = await sendBg({ type: "MARK_BIGO_UNCONF_RELOAD", forced });
+      if (tok?.ok && tok.allowed && !verifyInFlight && orderQueue.length === 0) {
+        window.location.reload();
+        return;
+      }
+    }
 
     unconfirmedSweepInFlight = true;
     unconfirmedSweepAbort = false;
@@ -1023,6 +1035,13 @@
 
     let tempPrevTabId = null;
     try {
+      // Wait cleanly for Vue cards to mount right after an idle reload (yields every 40ms to new bills!)
+      const mountEnd = Date.now() + 8000;
+      while (parseWithdrawCards().length === 0 && Date.now() < mountEnd) {
+        if (shouldYield()) return;
+        await sleep(80);
+      }
+
       // Phase 1: Lightweight read-only scan of up to ~60 recent cards (or 7 days), strictly yielding to bills!
       const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60_000;
       let cards = parseWithdrawCards();
@@ -1220,6 +1239,11 @@
 
     // Secondary low-priority task: ONLY when ZERO withdrawal bills are verifying/queued!
     if (list.length === 0 && !verifyInFlight && orderQueue.length === 0 && !unconfirmedSweepInFlight) {
+      const postReload = await sendBg({ type: "CONSUME_BIGO_UNCONF_RELOAD" });
+      if (postReload?.ok && postReload.pending) {
+        void runUnconfirmedBackgroundSweep({ forced: true, skipReload: true });
+        return;
+      }
       const hint = res.data?.unconfirmedScanHint;
       const forceNow = Boolean(hint?.hasForceRequests || hint?.manualScanRequested);
       const periodicDue = Boolean(
@@ -1228,7 +1252,7 @@
           Date.now() - lastVerifyActivityMs >= IDLE_AFTER_BILL_MS
       );
       if (forceNow || periodicDue) {
-        void runUnconfirmedBackgroundSweep({ forced: forceNow });
+        void runUnconfirmedBackgroundSweep({ forced: forceNow, skipReload: false });
       }
     }
   }

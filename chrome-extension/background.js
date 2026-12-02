@@ -196,6 +196,8 @@ const dispatchedTaskTabMap = new Map(); // taskId -> tabId (for instant un-submi
 const dispatchedBigoOrderIds = new Set();
 const dispatchedBalanceReqIds = new Set();
 const bigoReloadCounts = new Map(); // orderId -> count
+const bigoPendingUnconfReload = new Map(); // tabId -> { expiresAtMs, forced }
+const lastBigoUnconfReloadAtMs = new Map(); // tabId -> timestampMs (strict anti-loop cooldown)
 let lastBigoLoginAttemptMs = 0;
 const bcmsTabLastPath = new Map(); // tabId -> clean last non-/login path (e.g. "/fund/history", "/fund/request-pending")
 let bcmsLoginInFlightTabId = null;
@@ -373,6 +375,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   bcmsTabLastPath.delete(tabId);
+  bigoPendingUnconfReload.delete(tabId);
+  lastBigoUnconfReloadAtMs.delete(tabId);
   if (bcmsLoginInFlightTabId === tabId) {
     bcmsLoginInFlightTabId = null;
   }
@@ -842,6 +846,40 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .then((dataUrl) => sendResponse({ ok: true, dataUrl }))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
+  }
+
+  if (message.type === "MARK_BIGO_UNCONF_RELOAD") {
+    const tabId = sender?.tab?.id;
+    const forced = Boolean(message.forced);
+    const now = Date.now();
+    if (!tabId) {
+      sendResponse({ ok: false, allowed: false });
+      return false;
+    }
+    const lastMs = lastBigoUnconfReloadAtMs.get(tabId) || 0;
+    const cooldownMs = forced ? 30_000 : 10 * 60_000;
+    if (now - lastMs < cooldownMs) {
+      sendResponse({ ok: true, allowed: false });
+      return false;
+    }
+    lastBigoUnconfReloadAtMs.set(tabId, now);
+    bigoPendingUnconfReload.set(tabId, { expiresAtMs: now + 90_000, forced });
+    // Clear dispatched IDs right before reload so any withdrawal bill arriving mid-reload resumes immediately!
+    dispatchedBigoOrderIds.clear();
+    sendResponse({ ok: true, allowed: true });
+    return false;
+  }
+
+  if (message.type === "CONSUME_BIGO_UNCONF_RELOAD") {
+    const tabId = sender?.tab?.id;
+    const entry = tabId ? bigoPendingUnconfReload.get(tabId) : null;
+    if (tabId) bigoPendingUnconfReload.delete(tabId);
+    if (entry && Date.now() < entry.expiresAtMs) {
+      sendResponse({ ok: true, pending: true, forced: entry.forced });
+    } else {
+      sendResponse({ ok: true, pending: false, forced: false });
+    }
+    return false;
   }
 
   if (message.type === "BRIDGE_API") {
