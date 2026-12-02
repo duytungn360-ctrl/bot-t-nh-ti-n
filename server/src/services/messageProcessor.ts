@@ -73,6 +73,35 @@ function formatPoUsd(usd: number): string {
 }
 
 /**
+ * Formats compact Zalo reply for bank transfer bill screenshots:
+ *  - Incoming:
+ *      Nhận tiền: 2.000.000
+ *      Dư: 5.000.000   (or "Dư: 0" / "Còn nợ: -140.613.030")
+ *  - Outgoing (ADM):
+ *      Đã chuyển: - 2.000.000
+ *      Dư: 0
+ * Deliberately omits bank name, transaction code, and internal #Bxxxx code.
+ */
+function formatBankBillBalanceLine(balance: number): string {
+  const rounded = Math.round(balance);
+  if (rounded > 0) return `Dư: ${formatDotNumber(rounded)}`;
+  if (rounded === 0) return "Dư: 0";
+  return `Còn nợ: ${formatDotNumber(rounded)}`;
+}
+
+function formatBankBillReply(
+  direction: BillDirection,
+  amount: number,
+  balanceAfter: number
+): string {
+  const header =
+    direction === "outgoing"
+      ? `Đã chuyển: - ${formatDotNumber(amount)}`
+      : `Nhận tiền: ${formatDotNumber(amount)}`;
+  return [header, formatBankBillBalanceLine(balanceAfter)].join("\n");
+}
+
+/**
  * Customer payout VietQR (auto-capture customer STK, `stk`, `qr`, QR under settlements & `@Bot Dư/nợ`)
  * is enabled for:
  *  - All 🫘 bean withdrawal groups, AND
@@ -1878,10 +1907,7 @@ export class MessageProcessor {
             ctx.group.id
           );
           return {
-            replyText: [
-              `✅ ĐÃ DUYỆT BILL #${approved.shortCode} (${label}): ${signedAmount}${approved.bankName ? ` | ${approved.bankName}` : ""}`,
-              formatBalanceLine(newBal),
-            ].join("\n"),
+            replyText: formatBankBillReply(approved.direction, approved.amount, newBal),
             bill: approved,
           };
         } catch (err) {
@@ -2516,18 +2542,8 @@ export class MessageProcessor {
       }
 
       const currentBal = entry?.balanceAfter ?? this.ledger.getCurrentBalance(ctx.group.id);
-      const metaParts = [
-        bill.bankName,
-        bill.transactionCode ? `GD ${bill.transactionCode}` : null,
-        `#${bill.shortCode}`,
-      ].filter(Boolean);
-
-      const header = isOutgoing
-        ? `ADMIN CK: -${formatVnd(bill.amount)} | ${metaParts.join(" | ")}`
-        : `NHẬN CK: +${formatVnd(bill.amount)} | ${metaParts.join(" | ")}`;
-
       return {
-        replyText: [header, formatBalanceLine(currentBal)].join("\n"),
+        replyText: formatBankBillReply(direction, bill.amount, currentBal),
         bill,
         entry,
         parsedAI,

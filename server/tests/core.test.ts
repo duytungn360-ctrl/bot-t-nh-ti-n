@@ -634,8 +634,10 @@ test("exact screenshot reproduction, Admin RBAC, STK bank match & cross-group an
     });
     assert.equal(billOk.bill?.status, "approved");
     assert.ok(billOk.bill?.matchedOwnerBankId);
-    assert.ok(billOk.replyText?.includes("NHẬN CK: +50,000,000 đ"));
-    assert.ok(billOk.replyText?.includes("Còn nợ: -140,613,030 đ"));
+    assert.equal(billOk.replyText, "Nhận tiền: 50.000.000\nCòn nợ: -140.613.030");
+    assert.ok(!billOk.replyText?.includes("Vietcombank"));
+    assert.ok(!billOk.replyText?.includes("GD "));
+    assert.ok(!billOk.replyText?.includes("#B"));
 
     // 5. Cross-group duplicate protection: sending SAME transaction code to Group 2 is caught!
     const crossGroupDup = await processor.handleImageMessage({
@@ -783,8 +785,7 @@ test("exact screenshot reproduction, Admin RBAC, STK bank match & cross-group an
     });
     assert.equal(adminOutRes.bill?.direction, "outgoing");
     assert.equal(adminOutRes.bill?.status, "approved");
-    assert.ok(adminOutRes.replyText?.includes("ADMIN CK: -20,000,000 đ"));
-    assert.ok(adminOutRes.replyText?.includes("Còn nợ: -30,000,000 đ"));
+    assert.equal(adminOutRes.replyText, "Đã chuyển: - 20.000.000\nCòn nợ: -30.000.000");
     assert.equal(ledger.getCurrentBalance(g1.id), -30_000_000);
 
     // Also verify ADM Lê Diễm Nhi sending bill -> ALWAYS negative (-amount) too!
@@ -803,7 +804,7 @@ test("exact screenshot reproduction, Admin RBAC, STK bank match & cross-group an
     });
     assert.equal(nhiOutRes.bill?.direction, "outgoing");
     assert.equal(nhiOutRes.bill?.status, "approved");
-    assert.ok(nhiOutRes.replyText?.includes("ADMIN CK: -5,000,000 đ"));
+    assert.equal(nhiOutRes.replyText, "Đã chuyển: - 5.000.000\nCòn nợ: -35.000.000");
     assert.equal(ledger.getCurrentBalance(g1.id), -35_000_000);
 
     // 11. Non-ADM sender (even if CTV created the Zalo group!) sends bill -> ALWAYS incoming (+amount, paying debt)!
@@ -846,8 +847,7 @@ test("exact screenshot reproduction, Admin RBAC, STK bank match & cross-group an
     });
     assert.equal(ctvPayRes.bill?.direction, "incoming");
     assert.equal(ctvPayRes.bill?.status, "approved");
-    assert.ok(ctvPayRes.replyText?.includes("NHẬN CK: +20,000,000 đ"));
-    assert.ok(ctvPayRes.replyText?.includes("Còn nợ: -10,000,000 đ"));
+    assert.equal(ctvPayRes.replyText, "Nhận tiền: 20.000.000\nCòn nợ: -10.000.000");
     assert.equal(ledger.getCurrentBalance(ctvCreatedGroup.id), -10_000_000);
 
     // 12. Flipping direction via reviewTransferBill cleanly flips the sign in ledger (-5M -> +5M = delta +10M)
@@ -5395,7 +5395,7 @@ test("Nạp xu Tik: strict 2-line Tik\\n10k syntax, CTV/🫘 debit mode (-), ✅
         reasoning: "ADM outgoing transfer",
       },
     });
-    assert.ok(admPay1.replyText?.includes("ADMIN CK: -2,000,000 đ"));
+    assert.equal(admPay1.replyText, "Đã chuyển: - 2.000.000\nDư: 770.000");
     assert.equal(ledger.getCurrentBalance(tikImportGroup.id), 770_000);
 
     // ADM transfers remaining 770,000 đ -> balance becomes 0!
@@ -5423,7 +5423,7 @@ test("Nạp xu Tik: strict 2-line Tik\\n10k syntax, CTV/🫘 debit mode (-), ✅
         reasoning: "ADM outgoing transfer",
       },
     });
-    assert.ok(admPay2.replyText?.includes("ADMIN CK: -770,000 đ"));
+    assert.equal(admPay2.replyText, "Đã chuyển: - 770.000\nDư: 0");
     assert.equal(ledger.getCurrentBalance(tikImportGroup.id), 0);
   } finally {
     db.close();
