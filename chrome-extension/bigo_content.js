@@ -521,161 +521,455 @@
     return range.startText.startsWith(prefix) && range.endText.startsWith(prefix);
   }
 
-  function getOpenDatePickerModal() {
-    const modal = document.querySelector("header.select-date .date-picker.picker > .picker");
-    if (!modal) return null;
+  function getDatePickerSpans() {
+    return Array.from(document.querySelectorAll("header.select-date .date-picker span.date"));
+  }
+
+  function isElementVisiblyOpen(el, minHeight = 40) {
+    if (!el) return false;
     try {
-      const cs = window.getComputedStyle(modal);
-      if (cs.display === "none" || cs.visibility === "hidden") return null;
-      if (modal.getBoundingClientRect().height < 40) return null;
+      const cs = window.getComputedStyle(el);
+      if (cs.display === "none" || cs.visibility === "hidden") return false;
+      return el.getBoundingClientRect().height >= minHeight;
     } catch {
-      return null;
+      return false;
     }
-    return modal;
+  }
+
+  function getOpenDatePickerModal() {
+    const candidates = [
+      document.querySelector("header.select-date .date-picker .picker"),
+      document.querySelector("header.select-date .date-picker.picker > .picker"),
+      ...Array.from(document.querySelectorAll(".picker-panel")),
+    ];
+    for (const el of candidates) {
+      if (isElementVisiblyOpen(el, 40) && el.querySelectorAll(".wheel-wrapper > .wheel").length >= 3) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  function dispatchRealClick(el) {
+    if (!el) return;
+    let cx = 0;
+    let cy = 0;
+    try {
+      const r = el.getBoundingClientRect();
+      cx = Math.round(r.left + r.width / 2);
+      cy = Math.round(r.top + r.height / 2);
+    } catch {
+      // ignore
+    }
+    const baseInit = {
+      bubbles: true,
+      cancelable: true,
+      view: window,
+      clientX: cx,
+      clientY: cy,
+      button: 0,
+    };
+    try {
+      if (typeof PointerEvent === "function") {
+        el.dispatchEvent(
+          new PointerEvent("pointerdown", {
+            ...baseInit,
+            buttons: 1,
+            pointerId: 1,
+            pointerType: "mouse",
+            isPrimary: true,
+          })
+        );
+      }
+      el.dispatchEvent(new MouseEvent("mousedown", { ...baseInit, buttons: 1 }));
+      if (typeof PointerEvent === "function") {
+        el.dispatchEvent(
+          new PointerEvent("pointerup", {
+            ...baseInit,
+            buttons: 0,
+            pointerId: 1,
+            pointerType: "mouse",
+            isPrimary: true,
+          })
+        );
+      }
+      el.dispatchEvent(new MouseEvent("mouseup", { ...baseInit, buttons: 0 }));
+      el.dispatchEvent(new MouseEvent("click", { ...baseInit, buttons: 0 }));
+    } catch {
+      try {
+        el.click();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function parseElementTranslateY(el) {
+    if (!el) return null;
+    const raw =
+      el.style?.transform ||
+      (() => {
+        try {
+          return window.getComputedStyle(el).transform || "";
+        } catch {
+          return "";
+        }
+      })();
+    if (!raw || raw === "none") return 0;
+    const ty = raw.match(/translateY\(\s*([+-]?\d+(?:\.\d+)?)px\s*\)/i);
+    if (ty) return Number(ty[1]);
+    const t3d = raw.match(/translate3d\(\s*[^,]+,\s*([+-]?\d+(?:\.\d+)?)px/i);
+    if (t3d) return Number(t3d[1]);
+    const m3d = raw.match(/matrix3d\(([^)]+)\)/i);
+    if (m3d) {
+      const parts = m3d[1].split(",").map((s) => Number(s.trim()));
+      if (parts.length === 16 && Number.isFinite(parts[13])) return parts[13];
+    }
+    const m2d = raw.match(/matrix\(([^)]+)\)/i);
+    if (m2d) {
+      const parts = m2d[1].split(",").map((s) => Number(s.trim()));
+      if (parts.length === 6 && Number.isFinite(parts[5])) return parts[5];
+    }
+    return null;
+  }
+
+  function readWheelState(wheelEl) {
+    if (!wheelEl) return null;
+    const scrollUl = wheelEl.querySelector("ul.wheel-scroll");
+    const items = Array.from(wheelEl.querySelectorAll("ul.wheel-scroll > li.wheel-item"));
+    if (items.length === 0) return null;
+
+    // BetterScroll rotates the currently selected item to rotateX(0deg) and sets ul translateY(-idx * stepPx)
+    let rotateZeroIdx = -1;
+    for (let i = 0; i < items.length; i++) {
+      const tr = items[i].style?.transform || "";
+      if (/rotateX\(\s*-?0(?:\.0+)?deg\s*\)/i.test(tr)) {
+        rotateZeroIdx = i;
+        break;
+      }
+    }
+
+    const firstHeight = items[0].offsetHeight || Math.round(items[0].getBoundingClientRect().height) || 64;
+    const stepPx = firstHeight >= 24 && firstHeight <= 120 ? firstHeight : 64;
+    const translateY = parseElementTranslateY(scrollUl);
+    const tyIdx =
+      translateY !== null
+        ? Math.max(0, Math.min(items.length - 1, Math.round(-translateY / stepPx)))
+        : -1;
+
+    const selectedIndex = tyIdx >= 0 ? tyIdx : rotateZeroIdx >= 0 ? rotateZeroIdx : 0;
+    const selectedText = (items[selectedIndex]?.textContent || "").trim();
+    return {
+      scrollUl,
+      items,
+      stepPx,
+      translateY,
+      selectedIndex,
+      selectedText,
+    };
+  }
+
+  async function dragBetterScrollWheel(wheelEl, deltaSteps, stepPx) {
+    if (!wheelEl || deltaSteps === 0) return;
+    const rect = wheelEl.getBoundingClientRect();
+    const cx = Math.round(rect.left + rect.width / 2);
+    const startY = Math.round(rect.top + rect.height / 2);
+    // Moving to a LOWER index (e.g. Month 12 -> 11, deltaSteps = -1) means dragging DOWN (+stepPx).
+    // Moving to a HIGHER index (e.g. Day 1 -> 30, deltaSteps = +29) means dragging UP (-29 * stepPx).
+    const totalDy = -deltaSteps * stepPx;
+    const steps = Math.min(12, Math.max(4, Math.ceil(Math.abs(deltaSteps) / 3) + 3));
+
+    const fire = (type, y, buttons) => {
+      const init = {
+        bubbles: true,
+        cancelable: true,
+        view: window,
+        clientX: cx,
+        clientY: Math.round(y),
+        button: 0,
+        buttons,
+      };
+      if (typeof PointerEvent === "function") {
+        const pType =
+          type === "mousedown" ? "pointerdown" : type === "mousemove" ? "pointermove" : "pointerup";
+        wheelEl.dispatchEvent(
+          new PointerEvent(pType, { ...init, pointerId: 1, pointerType: "mouse", isPrimary: true })
+        );
+      }
+      wheelEl.dispatchEvent(new MouseEvent(type, init));
+    };
+
+    fire("mousedown", startY, 1);
+    for (let s = 1; s <= steps; s++) {
+      await sleep(22);
+      fire("mousemove", startY + (totalDy * s) / steps, 1);
+    }
+    await sleep(28);
+    fire("mouseup", startY + totalDy, 0);
+  }
+
+  async function selectDateWheelValue(wheelIndex, targetText, shouldAbort = () => false) {
+    const getWheelAndTarget = () => {
+      const modal = getOpenDatePickerModal();
+      if (!modal) return null;
+      const wheels = Array.from(modal.querySelectorAll(".wheel-wrapper > .wheel"));
+      const wheel = wheels[wheelIndex];
+      const state = readWheelState(wheel);
+      if (!wheel || !state) return null;
+      const targetIdx =
+        targetText === "__LAST__"
+          ? state.items.length - 1
+          : state.items.findIndex((li) => (li.textContent || "").trim() === String(targetText));
+      if (targetIdx < 0) return null;
+      return { wheel, state, targetIdx };
+    };
+
+    const initial = getWheelAndTarget();
+    if (!initial || shouldAbort()) return false;
+    if (initial.state.selectedIndex === initial.targetIdx) {
+      return true;
+    }
+
+    const isLanded = () => {
+      const cur = getWheelAndTarget();
+      return Boolean(cur && cur.state.selectedIndex === cur.targetIdx);
+    };
+
+    // Layer 1 (Primary): MAIN-world BetterScroll `wheelTo(targetIdx)` + `trigger('scrollEnd')`
+    try {
+      await sendBg({
+        type: "SET_BIGO_DATE_WHEEL_MAIN_WORLD",
+        wheelIndex,
+        targetText: String(targetText),
+      });
+    } catch {
+      // fall through cleanly to Layer 2
+    }
+    if (await waitForCondition(() => isLanded() || shouldAbort(), 500, 40)) {
+      return !shouldAbort();
+    }
+
+    // Layer 2 (Fallback): Real pointer + mouse tap directly on target li.wheel-item
+    const snap2 = getWheelAndTarget();
+    if (!snap2 || shouldAbort()) return false;
+    dispatchRealClick(snap2.state.items[snap2.targetIdx]);
+    if (await waitForCondition(() => isLanded() || shouldAbort(), 500, 40)) {
+      return !shouldAbort();
+    }
+
+    // Layer 3 (Guaranteed Fallback): Smooth BetterScroll vertical drag by exact pixel offset
+    for (let dragTry = 0; dragTry < 2 && !shouldAbort(); dragTry++) {
+      const snap3 = getWheelAndTarget();
+      if (!snap3) return false;
+      if (snap3.state.selectedIndex === snap3.targetIdx) return true;
+      await dragBetterScrollWheel(
+        snap3.wheel,
+        snap3.targetIdx - snap3.state.selectedIndex,
+        snap3.state.stepPx
+      );
+      if (await waitForCondition(() => isLanded() || shouldAbort(), 600, 45)) {
+        return !shouldAbort();
+      }
+    }
+
+    return isLanded() && !shouldAbort();
   }
 
   async function closeDatePickerIfOpen() {
     const modal = getOpenDatePickerModal();
     if (!modal) return;
-    const cancelBtn = modal.querySelector(".picker-choose > span.cancel");
+    const cancelBtn = modal.querySelector(".picker-choose > span.cancel, span.cancel");
     if (cancelBtn) {
-      cancelBtn.click();
+      dispatchRealClick(cancelBtn);
       await waitForCondition(() => !getOpenDatePickerModal(), 1500, 50);
     }
   }
 
   async function pickSingleDateWheel(spanIndex, year, month, day, shouldAbort = () => false) {
     const expectedText = `${year}.${pad2(month)}.${pad2(day)}`;
-    const spans = Array.from(
-      document.querySelectorAll("header.select-date .date-picker.picker > span.date")
-    );
-    if (spans.length < 2) return false;
-    if ((spans[spanIndex].textContent || "").trim() === expectedText) return true;
-    if (shouldAbort()) return false;
+    const expectedMonthPrefix = `${year}.${pad2(month)}.`;
 
-    await closeDatePickerIfOpen();
-    spans[spanIndex].click();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const spans = getDatePickerSpans();
+      if (spans.length < 2) return false;
+      if ((spans[spanIndex].textContent || "").trim() === expectedText) return true;
+      if (shouldAbort()) return false;
 
-    const opened = await waitForCondition(
-      () => Boolean(getOpenDatePickerModal()) || shouldAbort(),
-      2000,
-      50
-    );
-    if (!opened || shouldAbort()) {
       await closeDatePickerIfOpen();
-      return false;
-    }
+      dispatchRealClick(spans[spanIndex]);
 
-    const clickWheelText = (wheelIndex, targetText) => {
-      const modal = getOpenDatePickerModal();
-      if (!modal) return false;
-      const wheels = Array.from(modal.querySelectorAll(".wheel-wrapper > .wheel"));
-      const wheel = wheels[wheelIndex];
-      if (!wheel) return false;
-      const items = Array.from(wheel.querySelectorAll("ul.wheel-scroll > li.wheel-item"));
-      const hit = items.find((li) => (li.textContent || "").trim() === String(targetText));
-      if (!hit) return false;
-      hit.click();
-      return true;
-    };
-
-    // 1. Select Year
-    if (!clickWheelText(0, String(year))) {
-      await closeDatePickerIfOpen();
-      return false;
-    }
-    await sleep(220);
-    if (shouldAbort()) {
-      await closeDatePickerIfOpen();
-      return false;
-    }
-
-    // 2. Select Month (1..12 without leading zero)
-    if (!clickWheelText(1, String(month))) {
-      await closeDatePickerIfOpen();
-      return false;
-    }
-    // Wait for Day column to regenerate (e.g., 28/29/30/31 days for chosen month)
-    await waitForCondition(() => {
-      if (shouldAbort()) return true;
-      const modal = getOpenDatePickerModal();
-      const wheels = modal ? Array.from(modal.querySelectorAll(".wheel-wrapper > .wheel")) : [];
-      const dayWheel = wheels[2];
-      if (!dayWheel) return false;
-      return Array.from(dayWheel.querySelectorAll("ul.wheel-scroll > li.wheel-item")).some(
-        (li) => (li.textContent || "").trim() === String(day)
+      const opened = await waitForCondition(
+        () => Boolean(getOpenDatePickerModal()) || shouldAbort(),
+        2200,
+        50
       );
-    }, 1200, 60);
-    await sleep(160);
-    if (shouldAbort()) {
-      await closeDatePickerIfOpen();
-      return false;
-    }
-
-    // 3. Select Day (1..31 without leading zero; if target day > max available, pick last day!)
-    if (!clickWheelText(2, String(day))) {
-      const modal = getOpenDatePickerModal();
-      const wheels = modal ? Array.from(modal.querySelectorAll(".wheel-wrapper > .wheel")) : [];
-      const dayItems = wheels[2]
-        ? Array.from(wheels[2].querySelectorAll("ul.wheel-scroll > li.wheel-item"))
-        : [];
-      if (dayItems.length > 0) {
-        dayItems[dayItems.length - 1].click();
-      } else {
+      if (!opened || shouldAbort()) {
         await closeDatePickerIfOpen();
         return false;
       }
-    }
-    await sleep(220);
-    if (shouldAbort()) {
-      await closeDatePickerIfOpen();
-      return false;
-    }
+      await sleep(160);
 
-    // 4. Confirm
-    const modal = getOpenDatePickerModal();
-    const confirmBtn = modal?.querySelector(".picker-choose > span.confirm");
-    if (!confirmBtn) {
-      await closeDatePickerIfOpen();
-      return false;
+      // 1. Select Year (wheel 0)
+      const okYear = await selectDateWheelValue(0, String(year), shouldAbort);
+      if (!okYear || shouldAbort()) {
+        await closeDatePickerIfOpen();
+        if (shouldAbort()) return false;
+        continue;
+      }
+      await sleep(180);
+
+      // Record Day wheel length BEFORE changing month so we detect Vue rebuilding valid days (e.g. 3 -> 30)
+      const beforeDayCount = (() => {
+        const m = getOpenDatePickerModal();
+        const w = m ? m.querySelectorAll(".wheel-wrapper > .wheel")[2] : null;
+        return w ? w.querySelectorAll("ul.wheel-scroll > li.wheel-item").length : 0;
+      })();
+
+      // 2. Select Month (wheel 1: "1".."12")
+      const okMonth = await selectDateWheelValue(1, String(month), shouldAbort);
+      if (!okMonth || shouldAbort()) {
+        await closeDatePickerIfOpen();
+        if (shouldAbort()) return false;
+        continue;
+      }
+
+      // Wait for Day column to regenerate for the newly picked month (e.g. Dec 3 days -> Nov 30 days!)
+      await waitForCondition(() => {
+        if (shouldAbort()) return true;
+        const m = getOpenDatePickerModal();
+        const dayWheel = m ? m.querySelectorAll(".wheel-wrapper > .wheel")[2] : null;
+        if (!dayWheel) return false;
+        const dayItems = Array.from(dayWheel.querySelectorAll("ul.wheel-scroll > li.wheel-item"));
+        return (
+          dayItems.some((li) => (li.textContent || "").trim() === String(day)) ||
+          (dayItems.length > 0 && dayItems.length !== beforeDayCount)
+        );
+      }, 1500, 60);
+      await sleep(180);
+      if (shouldAbort()) {
+        await closeDatePickerIfOpen();
+        return false;
+      }
+
+      // 3. Select Day (wheel 2: exact day if available, else last available day of that month!)
+      const hasExactDay = (() => {
+        const m = getOpenDatePickerModal();
+        const dayWheel = m ? m.querySelectorAll(".wheel-wrapper > .wheel")[2] : null;
+        if (!dayWheel) return false;
+        return Array.from(dayWheel.querySelectorAll("ul.wheel-scroll > li.wheel-item")).some(
+          (li) => (li.textContent || "").trim() === String(day)
+        );
+      })();
+      const okDay = await selectDateWheelValue(
+        2,
+        hasExactDay ? String(day) : "__LAST__",
+        shouldAbort
+      );
+      if (!okDay || shouldAbort()) {
+        await closeDatePickerIfOpen();
+        if (shouldAbort()) return false;
+        continue;
+      }
+      await sleep(180);
+
+      // 4. Confirm ("Xác nhận") and strictly verify header span text updated!
+      const modal = getOpenDatePickerModal();
+      const confirmBtn = modal?.querySelector(".picker-choose > span.confirm, span.confirm");
+      if (!confirmBtn) {
+        await closeDatePickerIfOpen();
+        continue;
+      }
+      dispatchRealClick(confirmBtn);
+      await waitForCondition(() => !getOpenDatePickerModal() || shouldAbort(), 2500, 60);
+      if (shouldAbort()) return false;
+
+      const headerUpdated = await waitForCondition(() => {
+        const curSpans = getDatePickerSpans();
+        const txt = (curSpans[spanIndex]?.textContent || "").trim();
+        return txt === expectedText || (!hasExactDay && txt.startsWith(expectedMonthPrefix));
+      }, 2000, 60);
+      await sleep(220);
+
+      if (headerUpdated) {
+        return true;
+      }
     }
-    confirmBtn.click();
-    await waitForCondition(() => !getOpenDatePickerModal(), 2500, 60);
-    await sleep(250);
-    return true;
+    return false;
   }
 
   /**
    * Programmatically switches bigo.tv's BetterScroll wheel date filter to a full calendar month
-   * (Start Date first, then End Date, respecting Bigo's auto-clamp rules) and waits for list reload.
+   * (Start Date first, then End Date, respecting Bigo's 1-month auto-clamp rules) and waits cleanly
+   * for Step 2's POST .../act58588/agentWithdrawList reload to finish!
    */
   async function switchPortalToMonth(year, month, shouldAbort = () => false) {
     if (isPortalOnMonth(year, month)) return true;
     const target = getCalendarMonthRange(year, month);
-    const beforeCards = parseWithdrawCards();
-    const beforeSig = `${beforeCards.length}|${beforeCards[0]?.portalOrderKey || ""}`;
+    const targetCardPrefix = `${target.year}-${pad2(target.month)}-`;
+    setStatus(`📅 Đang chuyển lịch Bigo sang tháng ${pad2(month)}/${year}...`, "warn");
 
-    // Always set Start Date FIRST, then End Date SECOND (because Start Date auto-clamps End Date!)
-    const okStart = await pickSingleDateWheel(0, target.year, target.month, target.startDay, shouldAbort);
-    if (!okStart || shouldAbort()) return false;
+    // Step 1: Set Start Date FIRST (Bigo auto-clamps End Date to max 1-month window!)
+    const okStart = await pickSingleDateWheel(
+      0,
+      target.year,
+      target.month,
+      target.startDay,
+      shouldAbort
+    );
+    if (!okStart || shouldAbort()) {
+      if (!shouldAbort()) {
+        setStatus(`⚠️ Không chọn được ngày bắt đầu ${target.startText} trên Bigo`, "warn");
+      }
+      return false;
+    }
+    if (isBigoListLoading()) {
+      await waitForCondition(() => !isBigoListLoading() || shouldAbort(), 3000, 80);
+    }
     await sleep(320);
+    if (shouldAbort()) return false;
 
-    const okEnd = await pickSingleDateWheel(1, target.year, target.month, target.endDay, shouldAbort);
-    if (!okEnd || shouldAbort()) return false;
+    // Capture signature RIGHT BEFORE Step 2 so Step 1's list change doesn't fake Step 2 completion!
+    const beforeEndCards = parseWithdrawCards();
+    const beforeEndSig = `${beforeEndCards.length}|${beforeEndCards[0]?.portalOrderKey || ""}|${beforeEndCards[0]?.orderTime || ""}`;
 
-    // Wait cleanly for POST .../act58588/agentWithdrawList to update ul.order-list
+    // Step 2: Set End Date SECOND (e.g. 2026.11.30 or 2026.12.31)
+    const okEnd = await pickSingleDateWheel(
+      1,
+      target.year,
+      target.month,
+      target.endDay,
+      shouldAbort
+    );
+    if (!okEnd || shouldAbort()) {
+      if (!shouldAbort()) {
+        setStatus(`⚠️ Không chọn được ngày kết thúc ${target.endText} trên Bigo`, "warn");
+      }
+      return false;
+    }
+
+    // Wait cleanly for Step 2's POST .../act58588/agentWithdrawList response to render the target month!
     await waitForCondition(() => {
       if (shouldAbort()) return true;
+      if (isBigoListLoading()) return false;
       const curCards = parseWithdrawCards();
-      const curSig = `${curCards.length}|${curCards[0]?.portalOrderKey || ""}`;
-      return curSig !== beforeSig && !isBigoListLoading();
-    }, 4500, 100);
+      const curSig = `${curCards.length}|${curCards[0]?.portalOrderKey || ""}|${curCards[0]?.orderTime || ""}`;
+      const topMatchesMonth = Boolean(
+        curCards[0]?.orderTime && curCards[0].orderTime.startsWith(targetCardPrefix)
+      );
+      return curSig !== beforeEndSig || topMatchesMonth;
+    }, 5000, 100);
     if (isBigoListLoading()) {
       await waitForCondition(() => !isBigoListLoading() || shouldAbort(), 3000, 100);
     }
-    await sleep(300);
+    await sleep(320);
     scrollToPosition(0);
-    return isPortalOnMonth(year, month);
+
+    const switchedOk = isPortalOnMonth(year, month);
+    if (switchedOk) {
+      const range = readPortalDateRange();
+      setStatus(`📅 Đã chuyển lịch Bigo sang tháng ${pad2(month)}/${year} (${range.text})`, "ok");
+    }
+    return switchedOk;
   }
 
   // ==================== NATIVE BIGO STATUS FILTER DROPDOWNS ====================

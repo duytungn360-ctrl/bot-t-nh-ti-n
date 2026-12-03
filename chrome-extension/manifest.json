@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ZaloKC Secure Bridge for bcms.live",
-  "version": "2.8.24",
+  "version": "2.8.25",
   "description": "Kết nối cục bộ bảo mật 2 chiều (Zalo ↔ bcms.live & bigo.tv) trên 127.0.0.1. Tự động đăng nhập lại khi out phiên, chống duyệt đúp, đối chiếu rút đậu, tự theo dõi đơn chờ duyệt & cắt ảnh nhắc đơn chưa xác nhận.",
   "permissions": ["storage", "alarms", "scripting", "tabs"],
   "host_permissions": [

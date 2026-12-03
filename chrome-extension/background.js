@@ -1179,6 +1179,184 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === "SET_BIGO_DATE_WHEEL_MAIN_WORLD") {
+    const tabId = sender?.tab?.id;
+    const tabUrl = sender?.tab?.url || "";
+    const wheelIndex = Number(message.wheelIndex);
+    const targetText = String(message.targetText ?? "").trim();
+    if (
+      !tabId ||
+      !tabUrl.startsWith("https://www.bigo.tv/static-fed/reseller/") ||
+      !Number.isInteger(wheelIndex) ||
+      wheelIndex < 0 ||
+      wheelIndex > 2 ||
+      !targetText
+    ) {
+      sendResponse({ ok: false, error: "Invalid Bigo date wheel request" });
+      return false;
+    }
+    chrome.scripting
+      .executeScript({
+        target: { tabId },
+        world: "MAIN",
+        args: [wheelIndex, targetText],
+        func: (wIdx, wantedText) => {
+          const isVisible = (el) => {
+            if (!el) return false;
+            try {
+              const cs = window.getComputedStyle(el);
+              if (cs.display === "none" || cs.visibility === "hidden") return false;
+              return el.getBoundingClientRect().height >= 40;
+            } catch {
+              return false;
+            }
+          };
+
+          const modal =
+            [
+              document.querySelector("header.select-date .date-picker .picker"),
+              ...Array.from(document.querySelectorAll(".picker-panel")),
+            ].find((el) => isVisible(el) && el.querySelectorAll(".wheel-wrapper > .wheel").length >= 3) ||
+            null;
+          if (!modal) return { ok: false, reason: "no_modal" };
+
+          const wheels = Array.from(modal.querySelectorAll(".wheel-wrapper > .wheel"));
+          const wheelEl = wheels[wIdx];
+          if (!wheelEl) return { ok: false, reason: "no_wheel" };
+
+          const items = Array.from(wheelEl.querySelectorAll("ul.wheel-scroll > li.wheel-item"));
+          if (items.length === 0) return { ok: false, reason: "no_items" };
+
+          const targetIdx =
+            wantedText === "__LAST__"
+              ? items.length - 1
+              : items.findIndex((li) => (li.textContent || "").trim() === wantedText);
+          if (targetIdx < 0) {
+            return {
+              ok: false,
+              reason: "item_not_found",
+              sample: items.slice(0, 5).map((li) => (li.textContent || "").trim()),
+            };
+          }
+
+          // Strategy 1: Direct BetterScroll instance via Vue 2 component (`vm.wheels[wIdx].wheelTo(targetIdx)`)
+          const findBetterScroll = () => {
+            const seeds = [
+              modal,
+              modal.parentElement,
+              document.querySelector("header.select-date .date-picker"),
+              wheelEl,
+              wheelEl.parentElement,
+            ].filter(Boolean);
+            const visited = new Set();
+            const queue = [];
+            for (const el of seeds) {
+              if (el.__vue__ && !visited.has(el.__vue__)) {
+                visited.add(el.__vue__);
+                queue.push(el.__vue__);
+              }
+            }
+            let hops = 0;
+            while (queue.length > 0 && hops < 40) {
+              hops++;
+              const vm = queue.shift();
+              if (!vm || typeof vm !== "object") continue;
+              if (Array.isArray(vm.wheels) && vm.wheels[wIdx] && typeof vm.wheels[wIdx].wheelTo === "function") {
+                return { vm, bs: vm.wheels[wIdx] };
+              }
+              if (
+                vm.picker &&
+                Array.isArray(vm.picker.wheels) &&
+                vm.picker.wheels[wIdx] &&
+                typeof vm.picker.wheels[wIdx].wheelTo === "function"
+              ) {
+                return { vm: vm.picker, bs: vm.picker.wheels[wIdx] };
+              }
+              if (vm.$parent && !visited.has(vm.$parent)) {
+                visited.add(vm.$parent);
+                queue.push(vm.$parent);
+              }
+              if (Array.isArray(vm.$children)) {
+                for (const ch of vm.$children) {
+                  if (ch && !visited.has(ch)) {
+                    visited.add(ch);
+                    queue.push(ch);
+                  }
+                }
+              }
+            }
+            return null;
+          };
+
+          const found = findBetterScroll();
+          if (found?.bs) {
+            try {
+              const { vm, bs } = found;
+              const prevIdx =
+                typeof bs.getSelectedIndex === "function" ? bs.getSelectedIndex() : -1;
+              if (prevIdx !== targetIdx) {
+                bs.wheelTo(targetIdx);
+                // Ensure Vue's `scrollEnd` listener fires immediately so dependent Day wheel rebuilds!
+                if (typeof bs.trigger === "function") {
+                  bs.trigger("scrollEnd");
+                }
+              }
+              if (Array.isArray(vm.pickerSelectedIndex)) {
+                vm.pickerSelectedIndex[wIdx] = targetIdx;
+              }
+              return {
+                ok: true,
+                method: "bscroll_wheelTo",
+                targetIdx,
+                selectedIdx:
+                  typeof bs.getSelectedIndex === "function" ? bs.getSelectedIndex() : targetIdx,
+                totalItems: items.length,
+              };
+            } catch {
+              // Fall through cleanly to Strategy 2 mouse/pointer tap!
+            }
+          }
+
+          // Strategy 2: Native Pointer + Mouse event sequence on target li.wheel-item
+          const hit = items[targetIdx];
+          const rect = hit.getBoundingClientRect();
+          const cx = Math.round(rect.left + rect.width / 2);
+          const cy = Math.round(rect.top + rect.height / 2);
+          const evInit = {
+            bubbles: true,
+            cancelable: true,
+            view: window,
+            clientX: cx,
+            clientY: cy,
+            button: 0,
+            buttons: 1,
+          };
+          try {
+            if (typeof PointerEvent === "function") {
+              hit.dispatchEvent(new PointerEvent("pointerdown", { ...evInit, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+            }
+            hit.dispatchEvent(new MouseEvent("mousedown", evInit));
+            if (typeof PointerEvent === "function") {
+              hit.dispatchEvent(new PointerEvent("pointerup", { ...evInit, buttons: 0, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+            }
+            hit.dispatchEvent(new MouseEvent("mouseup", { ...evInit, buttons: 0 }));
+            hit.dispatchEvent(new MouseEvent("click", { ...evInit, buttons: 0 }));
+          } catch {
+            hit.click();
+          }
+          return {
+            ok: true,
+            method: "main_mouse_tap",
+            targetIdx,
+            totalItems: items.length,
+          };
+        },
+      })
+      .then((results) => sendResponse(results?.[0]?.result || { ok: false }))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
   if (message.type === "CHECK_AND_ATTACH_BCMS") {
     ensureAllBcmsTabsInjected()
       .then((tabs) => {
