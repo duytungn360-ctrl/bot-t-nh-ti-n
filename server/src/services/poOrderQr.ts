@@ -574,12 +574,14 @@ export type CachedPoPart =
   | { kind: "bank"; bank: ParsedCustomerBankAccount; createdAtMs: number };
 
 export class PoOrderQrBuffer {
-  private readonly pendingBySender = new Map<string, PendingPoSlot>();
+  // Per-sender FIFO queue (up to 12 items) so dropping 5-7 VietQR photos at once NEVER overwrites earlier QRs!
+  private readonly pendingBySender = new Map<string, PendingPoSlot[]>();
   private readonly msgCache = new Map<string, CachedPoPart>();
 
   private readonly senderTtlMs: number;
   private readonly crossSenderTtlMs: number;
   private readonly msgCacheTtlMs: number;
+  private readonly maxQueuePerSender = 12;
 
   constructor(options?: {
     senderTtlMs?: number;
@@ -592,9 +594,12 @@ export class PoOrderQrBuffer {
   }
 
   private prune(nowMs: number): void {
-    for (const [k, slot] of this.pendingBySender.entries()) {
-      if (nowMs > slot.expiresAtMs) {
+    for (const [k, queue] of this.pendingBySender.entries()) {
+      const alive = queue.filter((slot) => nowMs <= slot.expiresAtMs);
+      if (alive.length === 0) {
         this.pendingBySender.delete(k);
+      } else if (alive.length !== queue.length) {
+        this.pendingBySender.set(k, alive);
       }
     }
     for (const [k, item] of this.msgCache.entries()) {
@@ -659,40 +664,85 @@ export class PoOrderQrBuffer {
     this.pendingBySender.delete(`${groupId}::${senderZaloId}`);
   }
 
+  private removeQuotedSlotFromGroup(groupId: string, quote?: QuotedMessageRef | null): void {
+    if (!quote) return;
+    const ids = new Set(
+      [quote.msgId, quote.cliMsgId]
+        .filter((id): id is string => Boolean(id && id.trim()))
+        .map((id) => id.trim())
+    );
+    if (ids.size === 0) return;
+    const prefix = `${groupId}::`;
+    for (const [k, queue] of this.pendingBySender.entries()) {
+      if (!k.startsWith(prefix)) continue;
+      const filtered = queue.filter((slot) => !slot.sourceMsgId || !ids.has(slot.sourceMsgId));
+      if (filtered.length === 0) this.pendingBySender.delete(k);
+      else if (filtered.length !== queue.length) this.pendingBySender.set(k, filtered);
+    }
+  }
+
+  private pushSenderSlot(groupId: string, senderZaloId: string, slot: PendingPoSlot): void {
+    const key = `${groupId}::${senderZaloId}`;
+    const existing = this.pendingBySender.get(key) ?? [];
+    // Keep same-kind FIFO queue (up to 12 items so 5-7 QR photos sent at once are ALL preserved!)
+    const sameKind = existing.filter((s) => s.kind === slot.kind);
+    sameKind.push(slot);
+    if (sameKind.length > this.maxQueuePerSender) {
+      sameKind.splice(0, sameKind.length - this.maxQueuePerSender);
+    }
+    this.pendingBySender.set(key, sameKind);
+  }
+
   private takePendingOpposite(
     groupId: string,
     senderZaloId: string,
     wantedKind: "amount" | "bank",
     nowMs: number
   ): PendingPoSlot | null {
-    // 1. Same sender first (within 5 min)
+    // 1. Same sender first (FIFO within 5 min)
     const ownKey = `${groupId}::${senderZaloId}`;
-    const ownSlot = this.pendingBySender.get(ownKey);
-    if (ownSlot && ownSlot.kind === wantedKind && nowMs <= ownSlot.expiresAtMs) {
-      this.pendingBySender.delete(ownKey);
-      return ownSlot;
+    const ownQueue = this.pendingBySender.get(ownKey);
+    if (ownQueue && ownQueue.length > 0) {
+      const idx = ownQueue.findIndex(
+        (slot) => slot.kind === wantedKind && nowMs <= slot.expiresAtMs
+      );
+      if (idx >= 0) {
+        const [taken] = ownQueue.splice(idx, 1);
+        if (ownQueue.length === 0) this.pendingBySender.delete(ownKey);
+        return taken;
+      }
     }
 
-    // 2. Cross-sender fallback (within 90s ONLY if there is unambiguously 1 matching pending slot in this group!)
+    // 2. Cross-sender fallback (within 90s ONLY if there is unambiguously 1 matching sender queue in this group!)
     const prefix = `${groupId}::`;
-    const candidates: Array<{ key: string; slot: PendingPoSlot }> = [];
-    for (const [k, slot] of this.pendingBySender.entries()) {
+    const candidates: Array<{ key: string; idx: number; slot: PendingPoSlot }> = [];
+    for (const [k, queue] of this.pendingBySender.entries()) {
       if (!k.startsWith(prefix)) continue;
-      if (slot.kind !== wantedKind) continue;
-      if (nowMs - slot.createdAtMs <= this.crossSenderTtlMs && nowMs <= slot.expiresAtMs) {
-        candidates.push({ key: k, slot });
+      const idx = queue.findIndex(
+        (slot) =>
+          slot.kind === wantedKind &&
+          nowMs - slot.createdAtMs <= this.crossSenderTtlMs &&
+          nowMs <= slot.expiresAtMs
+      );
+      if (idx >= 0) {
+        candidates.push({ key: k, idx, slot: queue[idx] });
       }
     }
     if (candidates.length === 1) {
-      this.pendingBySender.delete(candidates[0].key);
-      return candidates[0].slot;
+      const c = candidates[0];
+      const q = this.pendingBySender.get(c.key);
+      if (q) {
+        q.splice(c.idx, 1);
+        if (q.length === 0) this.pendingBySender.delete(c.key);
+      }
+      return c.slot;
     }
     return null;
   }
 
   /**
    * Feeds a standalone VND amount into the pair buffer.
-   * Returns a paired `{ bank, amountVnd }` if a matching STK/QR is available (via quote or pending buffer),
+   * Returns a paired `{ bank, amountVnd }` if a matching STK/QR is available (via quote or pending FIFO queue),
    * otherwise stores `amountVnd` silently and returns `null`.
    */
   public feedAmount(params: {
@@ -716,16 +766,16 @@ export class PoOrderQrBuffer {
 
     // 1. Explicit Zalo reply to a bank STK / QR photo
     if (params.quotedBankOverride) {
-      this.clearSenderPending(params.groupId, params.senderZaloId);
+      this.removeQuotedSlotFromGroup(params.groupId, params.quote);
       return { bank: params.quotedBankOverride, amountVnd: params.amountVnd };
     }
     const quoted = this.lookupQuotedPart(params.groupId, params.quote, nowMs);
     if (quoted && quoted.kind === "bank") {
-      this.clearSenderPending(params.groupId, params.senderZaloId);
+      this.removeQuotedSlotFromGroup(params.groupId, params.quote);
       return { bank: quoted.bank, amountVnd: params.amountVnd };
     }
 
-    // 2. Match pending bank STK/QR in buffer
+    // 2. Match pending bank STK/QR in FIFO buffer
     const matchedBank = this.takePendingOpposite(
       params.groupId,
       params.senderZaloId,
@@ -736,8 +786,8 @@ export class PoOrderQrBuffer {
       return { bank: matchedBank.bank, amountVnd: params.amountVnd };
     }
 
-    // 3. Otherwise store pending amount silently (overwrites previous unconsumed amount by same sender)
-    this.pendingBySender.set(`${params.groupId}::${params.senderZaloId}`, {
+    // 3. Otherwise enqueue pending amount silently in FIFO queue
+    this.pushSenderSlot(params.groupId, params.senderZaloId, {
       kind: "amount",
       senderZaloId: params.senderZaloId,
       senderName: params.senderName,
@@ -751,8 +801,8 @@ export class PoOrderQrBuffer {
 
   /**
    * Feeds a bank account (from STK text or decoded VietQR photo) into the pair buffer.
-   * Returns a paired `{ bank, amountVnd }` if a matching amount is available (via caption, quote, or pending buffer),
-   * otherwise stores `bank` silently and returns `null`.
+   * Returns a paired `{ bank, amountVnd }` if a matching amount is available (via caption, quote, or pending FIFO queue),
+   * otherwise stores `bank` silently in FIFO queue (never overwriting earlier QRs!) and returns `null`.
    */
   public feedBank(params: {
     groupId: string;
@@ -779,18 +829,17 @@ export class PoOrderQrBuffer {
       typeof params.captionAmountVnd === "number" &&
       params.captionAmountVnd >= PO_PAYOUT_MIN_VND
     ) {
-      this.clearSenderPending(params.groupId, params.senderZaloId);
       return { bank: params.bank, amountVnd: params.captionAmountVnd };
     }
 
     // 2. Explicit Zalo reply to an amount message
     const quoted = this.lookupQuotedPart(params.groupId, params.quote, nowMs);
     if (quoted && quoted.kind === "amount") {
-      this.clearSenderPending(params.groupId, params.senderZaloId);
+      this.removeQuotedSlotFromGroup(params.groupId, params.quote);
       return { bank: params.bank, amountVnd: quoted.amountVnd };
     }
 
-    // 3. Match pending amount in buffer
+    // 3. Match pending amount in FIFO buffer
     const matchedAmt = this.takePendingOpposite(
       params.groupId,
       params.senderZaloId,
@@ -801,9 +850,9 @@ export class PoOrderQrBuffer {
       return { bank: params.bank, amountVnd: matchedAmt.amountVnd };
     }
 
-    // 4. Store pending bank silently unless caller opted out (e.g. dynamic QR already embedding an amount)
+    // 4. Enqueue pending bank silently in FIFO queue (up to 12 QRs!) unless caller opted out
     if (!params.skipBufferingIfUnpaired) {
-      this.pendingBySender.set(`${params.groupId}::${params.senderZaloId}`, {
+      this.pushSenderSlot(params.groupId, params.senderZaloId, {
         kind: "bank",
         senderZaloId: params.senderZaloId,
         senderName: params.senderName,

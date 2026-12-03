@@ -20,6 +20,7 @@ import { formatBeanRateTiersLines, parseBeanRateTiersMessage } from "../services
 import type { BcmsService } from "../services/bcmsService.js";
 import { isBeanEmojiGroup, type BigoService } from "../services/bigoService.js";
 import type { ConfigService } from "../services/configService.js";
+import { AsyncSemaphore } from "../services/geminiBillParser.js";
 import { isDefaultDebitThuGroupName, isThuGroupName, shouldAutoEnableGroup, type LedgerService } from "../services/ledger.js";
 import { shouldEnableCustomerPayoutQr, type MessageProcessor } from "../services/messageProcessor.js";
 import {
@@ -28,7 +29,7 @@ import {
   extractBoardItemImageUrls,
   parseCustomerBankAccountFromPinnedText,
 } from "../services/vietqr.js";
-import type { ZaloBotStatus, ZaloConnectionState } from "../types.js";
+import type { Group, ParsedBillAI, ZaloBotStatus, ZaloConnectionState } from "../types.js";
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -143,29 +144,10 @@ export function detectImageFormatFromBytes(
   return { valid: false, ext: ".jpg" };
 }
 
-/**
- * Extracts ALL ordered candidate photo URLs from a Zalo attachment object
- * (href, hd, normal, oriUrl, parsed JSON `params`, and `thumb` fallback),
- * supporting normal photos, HD/original-file photos, forwarded images, and albums!
- */
-export function extractPhotoUrlsFromAttachment(
-  content: unknown,
-  msgTypeRaw = ""
+function extractSinglePhotoUrlsFromObj(
+  attach: Record<string, unknown>,
+  msgType: string
 ): string[] {
-  if (!content || typeof content !== "object") return [];
-  const msgType = String(msgTypeRaw || "").toLowerCase();
-  // Explicitly skip videos, voices, stickers, GIF stickers, and audio clips
-  if (
-    msgType.includes("video") ||
-    msgType.includes("voice") ||
-    msgType.includes("audio") ||
-    msgType.includes("sticker") ||
-    msgType.includes("gif")
-  ) {
-    return [];
-  }
-
-  const attach = content as Partial<TAttachmentContent> & Record<string, unknown>;
   const titleStr = typeof attach.title === "string" ? attach.title.trim() : "";
   if (titleStr && NON_IMAGE_FILE_EXT_RE.test(titleStr)) {
     return [];
@@ -183,35 +165,43 @@ export function extractPhotoUrlsFromAttachment(
 
   pushUrl(attach.href);
   pushUrl(attach.hd);
+  pushUrl(attach.hdUrl);
   pushUrl(attach.normal);
+  pushUrl(attach.normalUrl);
   pushUrl(attach.oriUrl);
   pushUrl(attach.rawUrl);
   pushUrl(attach.url);
 
+  let parsedParams: Record<string, unknown> | null = null;
   if (typeof attach.params === "string" && attach.params.trim().startsWith("{")) {
     try {
-      const p = JSON.parse(attach.params) as Record<string, unknown>;
-      pushUrl(p.hd);
-      pushUrl(p.oriUrl);
-      pushUrl(p.normal);
-      pushUrl(p.href);
-      pushUrl(p.url);
-      pushUrl(p.thumb);
+      const p = JSON.parse(attach.params);
+      if (p && typeof p === "object" && !Array.isArray(p)) {
+        parsedParams = p as Record<string, unknown>;
+      }
     } catch {
       // ignore non-JSON params
     }
-  } else if (attach.params && typeof attach.params === "object") {
-    const p = attach.params as Record<string, unknown>;
-    pushUrl(p.hd);
-    pushUrl(p.oriUrl);
-    pushUrl(p.normal);
-    pushUrl(p.href);
-    pushUrl(p.url);
-    pushUrl(p.thumb);
+  } else if (attach.params && typeof attach.params === "object" && !Array.isArray(attach.params)) {
+    parsedParams = attach.params as Record<string, unknown>;
+  }
+
+  if (parsedParams) {
+    pushUrl(parsedParams.hd);
+    pushUrl(parsedParams.hdUrl);
+    pushUrl(parsedParams.oriUrl);
+    pushUrl(parsedParams.rawUrl);
+    pushUrl(parsedParams.normal);
+    pushUrl(parsedParams.normalUrl);
+    pushUrl(parsedParams.href);
+    pushUrl(parsedParams.url);
+    pushUrl(parsedParams.thumb);
+    pushUrl(parsedParams.thumbUrl);
   }
 
   // Always keep thumb last as reliable fallback if full-res href fails/403s
   pushUrl(attach.thumb);
+  pushUrl(attach.thumbUrl);
 
   const unique = Array.from(new Set(rawCandidates));
   if (unique.length === 0) return [];
@@ -226,13 +216,253 @@ export function extractPhotoUrlsFromAttachment(
   }
 
   // For generic/file/forwarded attachments, accept URLs that clearly point to an image file or Zalo photo CDN
-  const filtered = unique.filter(
+  return unique.filter(
     (u) =>
       IMAGE_FILE_EXT_RE.test(u) ||
       (u.includes("zdn.vn") && !u.includes("/video/") && !u.includes("/voice/")) ||
       (u.includes("zalo") && (u.includes("photo") || u.includes("image") || u.includes("jpg") || u.includes("png")))
   );
-  return filtered;
+}
+
+/**
+ * Extracts ALL distinct photo items from a Zalo attachment payload (returns `string[][]`, where each
+ * inner array is the ordered fallback URL list for 1 photo).
+ * Supports BOTH:
+ *  - Standard single-photo attachments (with `href -> hd -> normal -> oriUrl -> thumb` fallbacks), AND
+ *  - Multi-photo album containers (`content` as array, or `params.photos / items / medias / list / attachments`).
+ */
+export function extractPhotoItemsFromAttachment(
+  content: unknown,
+  msgTypeRaw = ""
+): string[][] {
+  if (!content || typeof content !== "object") return [];
+  const msgType = String(msgTypeRaw || "").toLowerCase();
+  // Explicitly skip videos, voices, stickers, GIF stickers, and audio clips
+  if (
+    msgType.includes("video") ||
+    msgType.includes("voice") ||
+    msgType.includes("audio") ||
+    msgType.includes("sticker") ||
+    msgType.includes("gif")
+  ) {
+    return [];
+  }
+
+  const results: string[][] = [];
+  const seenPrimary = new Set<string>();
+  const addItem = (urls: string[]) => {
+    if (urls.length === 0) return;
+    const primary = urls[0];
+    if (seenPrimary.has(primary)) return;
+    seenPrimary.add(primary);
+    results.push(urls);
+  };
+
+  if (Array.isArray(content)) {
+    for (const el of content) {
+      if (typeof el === "string" && /^https?:\/\//i.test(el.trim()) && !NON_IMAGE_FILE_EXT_RE.test(el.trim())) {
+        addItem([el.trim()]);
+      } else if (el && typeof el === "object") {
+        for (const sub of extractPhotoItemsFromAttachment(el, msgTypeRaw)) {
+          addItem(sub);
+        }
+      }
+    }
+    return results;
+  }
+
+  const attach = content as Partial<TAttachmentContent> & Record<string, unknown>;
+  const titleStr = typeof attach.title === "string" ? attach.title.trim() : "";
+  if (titleStr && NON_IMAGE_FILE_EXT_RE.test(titleStr)) {
+    return [];
+  }
+
+  // Check for multi-photo container arrays inside `attach` or parsed JSON `attach.params`
+  const containerArrays: unknown[][] = [];
+  const collectNestedArrays = (obj: Record<string, unknown>) => {
+    for (const key of ["photos", "items", "medias", "mediaList", "list", "attachments"]) {
+      const val = obj[key];
+      if (Array.isArray(val) && val.length > 0) {
+        containerArrays.push(val);
+      }
+    }
+  };
+  collectNestedArrays(attach);
+  if (typeof attach.params === "string" && attach.params.trim().startsWith("{")) {
+    try {
+      const p = JSON.parse(attach.params);
+      if (p && typeof p === "object" && !Array.isArray(p)) {
+        collectNestedArrays(p as Record<string, unknown>);
+      }
+    } catch {
+      // ignore non-JSON params
+    }
+  } else if (attach.params && typeof attach.params === "object" && !Array.isArray(attach.params)) {
+    collectNestedArrays(attach.params as Record<string, unknown>);
+  }
+
+  for (const arr of containerArrays) {
+    for (const item of arr) {
+      if (typeof item === "string") {
+        const clean = item.trim();
+        if (/^https?:\/\//i.test(clean) && !NON_IMAGE_FILE_EXT_RE.test(clean)) {
+          addItem([clean]);
+        }
+      } else if (item && typeof item === "object" && !Array.isArray(item)) {
+        const urls = extractSinglePhotoUrlsFromObj(item as Record<string, unknown>, msgType || "chat.photo");
+        addItem(urls);
+      }
+    }
+  }
+
+  if (results.length > 0) {
+    return results;
+  }
+
+  const single = extractSinglePhotoUrlsFromObj(attach, msgType);
+  if (single.length > 0) {
+    return [single];
+  }
+  return [];
+}
+
+/**
+ * Extracts ALL ordered candidate photo URLs for the primary photo of a Zalo attachment object
+ * (href, hd, normal, oriUrl, parsed JSON `params`, and `thumb` fallback).
+ */
+export function extractPhotoUrlsFromAttachment(
+  content: unknown,
+  msgTypeRaw = ""
+): string[] {
+  return extractPhotoItemsFromAttachment(content, msgTypeRaw)[0] ?? [];
+}
+
+function normalizeValidZaloId(raw: unknown): string {
+  if (raw === null || raw === undefined) return "";
+  const clean = String(raw).trim();
+  if (!clean || clean === "0" || clean === "null" || clean === "undefined") return "";
+  return clean;
+}
+
+/**
+ * Computes a collision-free dedup key for an incoming Zalo message, specifically guarding against
+ * multi-photo albums (5-7+ photos sent at once) where `msgId` can occasionally be `"0"` (truthy in JS!)
+ * or where multiple photos share a timestamp/cliMsgId.
+ */
+export function resolveZaloMessageDedupKey(msg: {
+  threadId?: string;
+  data?: {
+    msgId?: string | number;
+    realMsgId?: string | number;
+    cliMsgId?: string | number;
+    ts?: string | number;
+    content?: unknown;
+    msgType?: string;
+  };
+}): string {
+  const data = msg?.data;
+  if (!data) return "";
+
+  const serverId = normalizeValidZaloId(data.msgId) || normalizeValidZaloId(data.realMsgId);
+  if (serverId) return serverId;
+
+  const cliId = normalizeValidZaloId(data.cliMsgId);
+  const content = data.content;
+  let photoDisambiguator = "";
+
+  if (content && typeof content === "object" && !Array.isArray(content)) {
+    const obj = content as Record<string, unknown>;
+    let parsedParams: Record<string, unknown> | null = null;
+    if (typeof obj.params === "string" && obj.params.trim().startsWith("{")) {
+      try {
+        const p = JSON.parse(obj.params);
+        if (p && typeof p === "object" && !Array.isArray(p)) {
+          parsedParams = p as Record<string, unknown>;
+        }
+      } catch {
+        // ignore
+      }
+    } else if (obj.params && typeof obj.params === "object" && !Array.isArray(obj.params)) {
+      parsedParams = obj.params as Record<string, unknown>;
+    }
+
+    const photoId = normalizeValidZaloId(obj.photoId ?? parsedParams?.photoId);
+    const idInGroup =
+      obj.idInGroup !== undefined && obj.idInGroup !== null
+        ? String(obj.idInGroup).trim()
+        : parsedParams?.idInGroup !== undefined && parsedParams?.idInGroup !== null
+          ? String(parsedParams.idInGroup).trim()
+          : "";
+    const groupLayoutId = normalizeValidZaloId(obj.groupLayoutId ?? parsedParams?.groupLayoutId);
+    const firstUrl = extractPhotoUrlsFromAttachment(content, data.msgType)[0] ?? "";
+    const urlHash = firstUrl
+      ? crypto.createHash("sha1").update(firstUrl).digest("hex").slice(0, 10)
+      : "";
+
+    const parts = [
+      photoId ? `p:${photoId}` : "",
+      groupLayoutId ? `gl:${groupLayoutId}` : "",
+      idInGroup !== "" ? `idx:${idInGroup}` : "",
+      urlHash ? `u:${urlHash}` : "",
+    ].filter(Boolean);
+    if (parts.length > 0) {
+      photoDisambiguator = parts.join("|");
+    }
+  }
+
+  if (cliId) {
+    return photoDisambiguator ? `${cliId}::${photoDisambiguator}` : cliId;
+  }
+
+  const ts = normalizeValidZaloId(data.ts);
+  if (photoDisambiguator) {
+    return `${msg.threadId || "g"}::${ts || "0"}::${photoDisambiguator}`;
+  }
+  return "";
+}
+
+/**
+ * Crash-safe watermark tracker for incoming Zalo group messages:
+ * ensures `zalo_last_group_action_id` ONLY advances once a message AND every earlier in-flight
+ * message has either finished processing OR been durably persisted in `pending_photo_jobs`!
+ */
+export class InFlightCursorTracker {
+  private nextSeq = 1;
+  private readonly entries: Array<{
+    seq: number;
+    actionId: string | null;
+    tsMs: number;
+    done: boolean;
+  }> = [];
+
+  public begin(actionId: string | null, tsMs: number): number {
+    const seq = this.nextSeq++;
+    this.entries.push({ seq, actionId, tsMs, done: false });
+    // Safety cap against theoretical leaks (never expected in normal operation)
+    if (this.entries.length > 2000) {
+      this.entries.splice(0, this.entries.length - 1000);
+    }
+    return seq;
+  }
+
+  public complete(seq: number): { actionId: string | null; tsMs: number } | null {
+    const target = this.entries.find((e) => e.seq === seq);
+    if (target) {
+      target.done = true;
+    }
+    let highest: { actionId: string | null; tsMs: number } | null = null;
+    while (this.entries.length > 0 && this.entries[0].done) {
+      const popped = this.entries.shift()!;
+      if (popped.actionId || popped.tsMs > 0) {
+        highest = { actionId: popped.actionId, tsMs: popped.tsMs };
+      }
+    }
+    return highest;
+  }
+
+  public pendingCount(): number {
+    return this.entries.length;
+  }
 }
 
 export function extractPhotoUrlFromHistoryMessage(msg: {
@@ -410,6 +640,12 @@ export class ZaloBotManager extends EventEmitter {
   private readonly lastSentAtByGroup = new Map<string, number>();
   private readonly inFlightOutboxIds = new Set<string>();
   private readonly inFlightPhotoRetryIds = new Set<string>();
+  private readonly downloadSemaphore = new AsyncSemaphore(6);
+  private readonly inFlightOcrByGroupHash = new Map<
+    string,
+    Promise<{ imageHash: string; skippedDuplicate: boolean; parsedAI?: ParsedBillAI }>
+  >();
+  private readonly cursorTracker = new InFlightCursorTracker();
   private outboxRetryTimer: ReturnType<typeof setInterval> | null = null;
   private photoRetryTimer: ReturnType<typeof setInterval> | null = null;
   private broadcastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2422,6 +2658,58 @@ export class ZaloBotManager extends EventEmitter {
     }, 650);
   }
 
+  private completeGroupCursor(seq: number): void {
+    const safeWatermark = this.cursorTracker.complete(seq);
+    if (safeWatermark) {
+      this.ledger.saveZaloLastGroupCursor(safeWatermark.actionId, safeWatermark.tsMs);
+    }
+  }
+
+  private async prefetchSinglePhotoItem(
+    group: Group,
+    urls: string[]
+  ): Promise<
+    | { status: "download_failed"; urls: string[] }
+    | { status: "ocr_failed"; urls: string[]; downloaded: { buffer: Buffer; ext: string }; error: string }
+    | {
+        status: "ready";
+        urls: string[];
+        downloaded: { buffer: Buffer; ext: string };
+        preParsed?: ParsedBillAI;
+      }
+  > {
+    const downloaded = await this.downloadSemaphore.run(() => this.downloadImage(urls));
+    if (!downloaded) {
+      return { status: "download_failed", urls };
+    }
+    const imageHash = crypto.createHash("sha256").update(downloaded.buffer).digest("hex");
+    const dedupKey = `${group.id}::${imageHash}`;
+    try {
+      let ocrPromise = this.inFlightOcrByGroupHash.get(dedupKey);
+      if (!ocrPromise) {
+        ocrPromise = this.processor.preParseImageForGroup(group, downloaded.buffer);
+        this.inFlightOcrByGroupHash.set(dedupKey, ocrPromise);
+        void ocrPromise
+          .finally(() => {
+            if (this.inFlightOcrByGroupHash.get(dedupKey) === ocrPromise) {
+              this.inFlightOcrByGroupHash.delete(dedupKey);
+            }
+          })
+          .catch(() => undefined);
+      }
+      const pre = await ocrPromise;
+      return {
+        status: "ready",
+        urls,
+        downloaded,
+        preParsed: pre.skippedDuplicate ? undefined : pre.parsedAI,
+      };
+    } catch (ocrErr) {
+      const ocrMsg = ocrErr instanceof Error ? ocrErr.message : String(ocrErr);
+      return { status: "ocr_failed", urls, downloaded, error: ocrMsg };
+    }
+  }
+
   private async handleCatchupOldGroupMessages(msgs: Message[]): Promise<void> {
     const now = Date.now();
     const maxLookbackMs = 15 * 60_000; // Strict 15-minute safety guardrail against replaying old chats
@@ -2430,8 +2718,9 @@ export class ZaloBotManager extends EventEmitter {
       .sort((a, b) => Number(a.data.ts || 0) - Number(b.data.ts || 0));
 
     let recovered = 0;
+    const tasks: Array<Promise<void>> = [];
     for (const gm of groupMsgs) {
-      const msgId = String(gm.data.msgId || gm.data.cliMsgId || "").trim();
+      const msgId = resolveZaloMessageDedupKey(gm);
       const tsMs = Number(gm.data.ts || 0);
       if (Number.isFinite(tsMs) && tsMs > 0 && now - tsMs > maxLookbackMs) {
         continue;
@@ -2445,7 +2734,12 @@ export class ZaloBotManager extends EventEmitter {
         continue;
       }
       recovered += 1;
-      await this.handleIncomingMessage(gm);
+      // Launch synchronously in sorted chronological order so Stage 1 downloads+OCRs in parallel
+      // while Stage 2 commits strictly in exact FIFO order!
+      tasks.push(this.handleIncomingMessage(gm));
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
     }
 
     if (recovered > 0) {
@@ -2458,143 +2752,197 @@ export class ZaloBotManager extends EventEmitter {
   }
 
   public async flushPendingPhotoJobs(): Promise<number> {
-    const dueJobs = this.ledger.listDuePendingPhotoJobs(10);
+    const dueJobs = this.ledger.listDuePendingPhotoJobs(25);
     if (dueJobs.length === 0) return 0;
 
     let recoveredCount = 0;
+    const jobTasks: Array<Promise<void>> = [];
+
     for (const job of dueJobs) {
       if (this.inFlightPhotoRetryIds.has(job.id)) continue;
       this.inFlightPhotoRetryIds.add(job.id);
 
-      try {
-        await this.enqueueGroupIncoming(job.zaloGroupId, async () => {
-          const group = this.ledger.getGroupById(job.groupId) ?? this.ledger.getGroupByZaloId(job.zaloGroupId);
-          if (!group || !group.isActive) {
-            this.ledger.markPendingPhotoJobCompleted(job.id);
-            return;
-          }
+      const groupSnapshot =
+        this.ledger.getGroupById(job.groupId) ?? this.ledger.getGroupByZaloId(job.zaloGroupId);
 
-          let imageBuffer: Buffer | null = null;
-          let ext = job.originalExt || ".jpg";
-          if (job.localFilePath && fs.existsSync(job.localFilePath)) {
-            try {
-              imageBuffer = await fs.promises.readFile(job.localFilePath);
-            } catch {
-              imageBuffer = null;
-            }
-          }
-
-          if (!imageBuffer) {
-            const downloaded = await this.downloadImage(job.urls);
-            if (!downloaded) {
-              const st = this.ledger.markPendingPhotoJobRetry(
-                job.id,
-                "Không tải được ảnh từ Zalo CDN khi thử lại"
-              );
-              if (st.permanentFail) {
-                this.ledger.addLog(
-                  "error",
-                  "zalo.photo_retry_exhausted",
-                  `Hết 6 lần thử tải ảnh từ ${job.senderName} trong "${group.name}" — anh/chị gửi lại ảnh giúp em nhé!`,
-                  group.id
-                );
-              }
-              return;
-            }
-            imageBuffer = downloaded.buffer;
-            ext = downloaded.ext;
-            const savedPath = this.saveRetryPhotoFile(imageBuffer, ext);
-            if (savedPath) {
-              this.ledger.updatePendingPhotoJobLocalFile(job.id, savedPath, ext);
-              job.localFilePath = savedPath;
-            }
-          }
-
-          let parsedQuote = null;
-          if (job.quoteJson) {
-            try {
-              parsedQuote = JSON.parse(job.quoteJson);
-            } catch {
-              parsedQuote = null;
-            }
-          }
-
+      // Stage 1: Prefetch image & OCR in parallel across all due retry jobs (handles 5-7+ photo bursts fast!)
+      const prefetchPromise = (async () => {
+        if (!groupSnapshot || !groupSnapshot.isActive) {
+          return { kind: "inactive" as const };
+        }
+        let imageBuffer: Buffer | null = null;
+        let ext = job.originalExt || ".jpg";
+        if (job.localFilePath && fs.existsSync(job.localFilePath)) {
           try {
-            const result = await this.processor.handleImageMessage({
-              group,
-              senderZaloId: job.senderZaloId,
-              senderName: job.senderName,
-              imageBuffer,
-              originalExt: ext,
-              botOwnZaloId: this.ownId,
-              sourceMessageId: job.msgId,
-              sourceCliMsgId: job.cliMsgId,
-              caption: job.caption,
-              quotedMessage: parsedQuote,
-              silentPendingIfOnline: true,
-            });
+            imageBuffer = await fs.promises.readFile(job.localFilePath);
+          } catch {
+            imageBuffer = null;
+          }
+        }
+        if (!imageBuffer) {
+          const downloaded = await this.downloadSemaphore.run(() => this.downloadImage(job.urls));
+          if (!downloaded) {
+            return { kind: "download_failed" as const };
+          }
+          imageBuffer = downloaded.buffer;
+          ext = downloaded.ext;
+          const savedPath = this.saveRetryPhotoFile(imageBuffer, ext);
+          if (savedPath) {
+            this.ledger.updatePendingPhotoJobLocalFile(job.id, savedPath, ext);
+            job.localFilePath = savedPath;
+          }
+        }
+        try {
+          const pre = await this.processor.preParseImageForGroup(groupSnapshot, imageBuffer);
+          return {
+            kind: "ready" as const,
+            imageBuffer,
+            ext,
+            preParsed: pre.skippedDuplicate ? undefined : pre.parsedAI,
+          };
+        } catch (ocrErr) {
+          const ocrMsg = ocrErr instanceof Error ? ocrErr.message : String(ocrErr);
+          return { kind: "ocr_failed" as const, error: ocrMsg };
+        }
+      })();
 
-            this.ledger.markPendingPhotoJobCompleted(job.id);
+      // Stage 2: Commit each retry job strictly in per-group FIFO order!
+      const task = this.enqueueGroupIncoming(job.zaloGroupId, async () => {
+        const group =
+          this.ledger.getGroupById(job.groupId) ?? this.ledger.getGroupByZaloId(job.zaloGroupId);
+        const stage1 = await prefetchPromise;
+        if (!group || !group.isActive || stage1.kind === "inactive") {
+          this.ledger.markPendingPhotoJobCompleted(job.id);
+          return;
+        }
+        if (stage1.kind === "download_failed") {
+          const st = this.ledger.markPendingPhotoJobRetry(
+            job.id,
+            "Không tải được ảnh từ Zalo CDN khi thử lại"
+          );
+          if (st.permanentFail) {
+            this.ledger.addLog(
+              "error",
+              "zalo.photo_retry_exhausted",
+              `Hết 6 lần thử tải ảnh từ ${job.senderName} trong "${group.name}" — anh/chị gửi lại ảnh giúp em nhé!`,
+              group.id
+            );
+          }
+          return;
+        }
+        if (stage1.kind === "ocr_failed") {
+          const st = this.ledger.markPendingPhotoJobRetry(job.id, stage1.error);
+          if (st.permanentFail) {
             if (job.localFilePath && fs.existsSync(job.localFilePath)) {
               try {
                 fs.unlinkSync(job.localFilePath);
               } catch {
-                // ignore temp cleanup error
-              }
-            }
-            recoveredCount += 1;
-
-            if (result.replyText) {
-              await this.enqueueGroupReply(job.zaloGroupId, result.replyText, {
-                priority: true,
-                attachmentPath: result.attachmentPath ?? null,
-              });
-            }
-            if (result.extraReplies && result.extraReplies.length > 0) {
-              for (const extra of result.extraReplies) {
-                if (extra.replyText) {
-                  await this.enqueueGroupReply(job.zaloGroupId, extra.replyText, {
-                    priority: true,
-                    attachmentPath: extra.attachmentPath ?? null,
-                  });
-                }
+                // ignore
               }
             }
             this.ledger.addLog(
-              "info",
-              "zalo.photo_retry_recovered",
-              `Đã tự phục hồi & xử lý thành công ảnh từ ${job.senderName} trong "${group.name}" sau lần thử #${job.attempts}!`,
+              "error",
+              "zalo.photo_retry_exhausted",
+              `Lỗi Gemini AI sau 6 lần tự thử lại ảnh từ ${job.senderName} trong "${group.name}": ${stage1.error}`,
               group.id
             );
-            this.emit("data_updated", { groupId: group.id });
-          } catch (ocrErr) {
-            const ocrMsg = ocrErr instanceof Error ? ocrErr.message : String(ocrErr);
-            const st = this.ledger.markPendingPhotoJobRetry(job.id, ocrMsg);
-            if (st.permanentFail) {
-              if (job.localFilePath && fs.existsSync(job.localFilePath)) {
-                try {
-                  fs.unlinkSync(job.localFilePath);
-                } catch {
-                  // ignore
-                }
-              }
-              this.ledger.addLog(
-                "error",
-                "zalo.photo_retry_exhausted",
-                `Lỗi Gemini AI sau 6 lần tự thử lại ảnh từ ${job.senderName} trong "${group.name}": ${ocrMsg}`,
-                group.id
-              );
+          }
+          return;
+        }
+
+        let parsedQuote = null;
+        if (job.quoteJson) {
+          try {
+            parsedQuote = JSON.parse(job.quoteJson);
+          } catch {
+            parsedQuote = null;
+          }
+        }
+
+        try {
+          const result = await this.processor.handleImageMessage({
+            group,
+            senderZaloId: job.senderZaloId,
+            senderName: job.senderName,
+            imageBuffer: stage1.imageBuffer,
+            originalExt: stage1.ext,
+            botOwnZaloId: this.ownId,
+            sourceMessageId: job.msgId,
+            sourceCliMsgId: job.cliMsgId,
+            caption: job.caption,
+            quotedMessage: parsedQuote,
+            preParsed: stage1.preParsed,
+            allowAiQrFallback: true,
+            silentPendingIfOnline: true,
+          });
+
+          this.ledger.markPendingPhotoJobCompleted(job.id);
+          if (job.localFilePath && fs.existsSync(job.localFilePath)) {
+            try {
+              fs.unlinkSync(job.localFilePath);
+            } catch {
+              // ignore temp cleanup error
             }
           }
-        });
-      } finally {
+          recoveredCount += 1;
+
+          if (result.replyText) {
+            await this.enqueueGroupReply(job.zaloGroupId, result.replyText, {
+              priority: true,
+              attachmentPath: result.attachmentPath ?? null,
+            });
+          }
+          if (result.extraReplies && result.extraReplies.length > 0) {
+            for (const extra of result.extraReplies) {
+              if (extra.replyText) {
+                await this.enqueueGroupReply(job.zaloGroupId, extra.replyText, {
+                  priority: true,
+                  attachmentPath: extra.attachmentPath ?? null,
+                });
+              }
+            }
+          }
+          this.ledger.addLog(
+            "info",
+            "zalo.photo_retry_recovered",
+            `Đã tự phục hồi & xử lý thành công ảnh từ ${job.senderName} trong "${group.name}" sau lần thử #${job.attempts}!`,
+            group.id
+          );
+          this.emit("data_updated", { groupId: group.id });
+        } catch (ocrErr) {
+          const ocrMsg = ocrErr instanceof Error ? ocrErr.message : String(ocrErr);
+          const st = this.ledger.markPendingPhotoJobRetry(job.id, ocrMsg);
+          if (st.permanentFail) {
+            if (job.localFilePath && fs.existsSync(job.localFilePath)) {
+              try {
+                fs.unlinkSync(job.localFilePath);
+              } catch {
+                // ignore
+              }
+            }
+            this.ledger.addLog(
+              "error",
+              "zalo.photo_retry_exhausted",
+              `Lỗi Gemini AI sau 6 lần tự thử lại ảnh từ ${job.senderName} trong "${group.name}": ${ocrMsg}`,
+              group.id
+            );
+          }
+        }
+      }).finally(() => {
         this.inFlightPhotoRetryIds.delete(job.id);
-      }
+      });
+
+      jobTasks.push(task);
+    }
+
+    if (jobTasks.length > 0) {
+      await Promise.all(jobTasks);
     }
     return recoveredCount;
   }
 
   private async handleIncomingMessage(message: Message): Promise<void> {
+    let cursorSeq: number | null = null;
     try {
       this.cleanupCaches();
       if (message.type === ThreadType.User) {
@@ -2604,12 +2952,10 @@ export class ZaloBotManager extends EventEmitter {
       if (message.type !== ThreadType.Group) return;
 
       const groupMsg = message as GroupMessage;
-      const msgId = String(groupMsg.data.msgId || groupMsg.data.cliMsgId || "").trim();
-      const rawActionId = groupMsg.data.actionId ? String(groupMsg.data.actionId).trim() : null;
+      const msgId = resolveZaloMessageDedupKey(groupMsg);
+      const rawActionId = normalizeValidZaloId(groupMsg.data.actionId) || null;
       const rawTsMs = Number(groupMsg.data.ts || 0);
-      if (rawActionId || rawTsMs > 0) {
-        this.ledger.saveZaloLastGroupCursor(rawActionId, rawTsMs > 0 ? rawTsMs : Date.now());
-      }
+      const safeTsMs = Number.isFinite(rawTsMs) && rawTsMs > 0 ? rawTsMs : Date.now();
 
       if (msgId) {
         if (
@@ -2617,24 +2963,54 @@ export class ZaloBotManager extends EventEmitter {
           this.processedIncomingIds.has(msgId) ||
           this.ledger.hasZaloMessageBeenProcessed(msgId)
         ) {
+          // Safe to advance cursor for already-known/echoed messages
+          const seq = this.cursorTracker.begin(rawActionId, safeTsMs);
+          this.completeGroupCursor(seq);
           return;
         }
-        this.processedIncomingIds.set(msgId, Date.now() + 10 * 60_000);
+        this.processedIncomingIds.set(msgId, Date.now() + 15 * 60_000);
       }
 
       const content = groupMsg.data.content;
       if (typeof content === "string" && groupMsg.isSelf) {
         const key = `${groupMsg.threadId}::${content.trim()}`;
         if (this.sentTextHashes.has(key)) {
+          const seq = this.cursorTracker.begin(rawActionId, safeTsMs);
+          this.completeGroupCursor(seq);
           return;
         }
       }
 
       const zaloGroupId = groupMsg.threadId;
+      // Register crash-safe cursor watermark BEFORE queuing work: SQLite cursor will ONLY advance
+      // after this message AND every earlier in-flight photo/message has finished or been persisted!
+      cursorSeq = this.cursorTracker.begin(rawActionId, safeTsMs);
 
-      // Strictly serialize all messages/photos within the SAME Zalo group (FIFO arrival order)
-      // while allowing DIFFERENT groups to run concurrently! Prevents multi-photo album races,
-      // duplicate-bill race conditions, and out-of-order balance replies.
+      // 2-Stage Pipelined Burst Architecture (for 5-7+ photos sent at once!):
+      //  - Stage 1 starts IMMEDIATELY in parallel on arrival (downloadSemaphore=6 + ocrSemaphore=5)
+      //    so signed Zalo CDN URLs are captured immediately and 7 photos finish OCR in ~6-8s instead of 45-90s!
+      //  - Stage 2 is queued SYNCHRONOUSLY into `groupIncomingQueue` BEFORE awaiting Stage 1,
+      //    guaranteeing 100% strict FIFO arrival order for ledger writes, balances, PO QR pairing, and replies!
+      const preExtractedPhotoItems =
+        typeof content !== "string"
+          ? extractPhotoItemsFromAttachment(content, groupMsg.data.msgType)
+          : [];
+      const existingActiveGroup = this.ledger.getGroupByZaloId(zaloGroupId);
+      const canParallelPrefetch = Boolean(
+        preExtractedPhotoItems.length > 0 &&
+          existingActiveGroup?.isActive &&
+          (!groupMsg.isSelf || (this.pendingBotImageUploads.get(zaloGroupId) ?? 0) === 0)
+      );
+
+      const stage1PrefetchPromise =
+        canParallelPrefetch && existingActiveGroup
+          ? Promise.all(
+              preExtractedPhotoItems.map((urls) =>
+                this.prefetchSinglePhotoItem(existingActiveGroup, urls)
+              )
+            )
+          : null;
+
       await this.enqueueGroupIncoming(zaloGroupId, async () => {
         if (msgId && (this.sentMsgIds.has(msgId) || this.ledger.hasZaloMessageBeenProcessed(msgId))) {
           return;
@@ -2804,8 +3180,12 @@ export class ZaloBotManager extends EventEmitter {
           }
         }
 
-        const photoUrls = this.extractPhotoUrls(groupMsg);
-        if (photoUrls.length === 0) {
+        const photoItems =
+          preExtractedPhotoItems.length > 0
+            ? preExtractedPhotoItems
+            : extractPhotoItemsFromAttachment(content, groupMsg.data.msgType);
+
+        if (photoItems.length === 0) {
           // Fallback for native Zalo Bank Account e-cards / structured attachments in PO groups
           // (e.g., customer shares a Zalo "Số tài khoản" card without plain text)
           if (content && typeof content === "object") {
@@ -2864,101 +3244,147 @@ export class ZaloBotManager extends EventEmitter {
         this.ledger.addLog(
           "info",
           "zalo.photo_received",
-          `Nhận ảnh mới từ ${senderName} trong "${group.name}", đang gửi Gemini AI kiểm tra...`,
+          photoItems.length > 1
+            ? `Nhận chùm ${photoItems.length} ảnh từ ${senderName} trong "${group.name}", đang gửi Gemini AI kiểm tra...`
+            : `Nhận ảnh mới từ ${senderName} trong "${group.name}", đang gửi Gemini AI kiểm tra...`,
           group.id
         );
 
-        const downloaded = await this.downloadImage(photoUrls);
-        if (!downloaded) {
-          // NEVER silently drop! Persist into SQLite retry queue (retries over ~9 min automatically!)
-          this.ledger.enqueuePendingPhotoJob({
-            groupId: group.id,
-            zaloGroupId,
-            senderZaloId: senderUid,
-            senderName,
-            msgId: msgId || null,
-            cliMsgId: photoCliMsgId,
-            caption: photoCaption,
-            quoteJson: photoQuote ? JSON.stringify(photoQuote) : null,
-            urls: photoUrls,
-            lastError: "Tạm lỗi tải ảnh từ Zalo CDN",
-          });
-          if (msgId) this.ledger.markZaloMessageProcessed(msgId, zaloGroupId);
-          this.ledger.addLog(
-            "warn",
-            "zalo.photo_queued_retry",
-            `Tạm chưa tải được ảnh từ Zalo CDN (${senderName} trong "${group.name}") — đã lưu hàng đợi tự thử lại để không mất bill/ảnh đậu!`,
-            group.id
-          );
-          return;
-        }
+        // Use already-completed parallel Stage 1 prefetch if available, else prefetch all items in parallel now!
+        const preparedItems = stage1PrefetchPromise
+          ? await stage1PrefetchPromise
+          : await Promise.all(
+              photoItems.map((urls) => this.prefetchSinglePhotoItem(group!, urls))
+            );
 
-        let result;
-        try {
-          result = await this.processor.handleImageMessage({
-            group,
-            senderZaloId: senderUid,
-            senderName,
-            imageBuffer: downloaded.buffer,
-            originalExt: downloaded.ext,
-            botOwnZaloId: this.ownId,
-            sourceMessageId: msgId || null,
-            sourceCliMsgId: photoCliMsgId,
-            caption: photoCaption,
-            quotedMessage: photoQuote,
-            silentPendingIfOnline: true,
-          });
-        } catch (ocrErr) {
-          const ocrMsg = ocrErr instanceof Error ? ocrErr.message : String(ocrErr);
-          // Save the already-downloaded photo bytes to disk & enqueue durable retry so OCR outage NEVER drops a bill!
-          const savedPath = this.saveRetryPhotoFile(downloaded.buffer, downloaded.ext);
-          this.ledger.enqueuePendingPhotoJob({
-            groupId: group.id,
-            zaloGroupId,
-            senderZaloId: senderUid,
-            senderName,
-            msgId: msgId || null,
-            cliMsgId: photoCliMsgId,
-            caption: photoCaption,
-            quoteJson: photoQuote ? JSON.stringify(photoQuote) : null,
-            urls: photoUrls,
-            localFilePath: savedPath,
-            originalExt: downloaded.ext,
-            lastError: ocrMsg,
-          });
-          if (msgId) this.ledger.markZaloMessageProcessed(msgId, zaloGroupId);
-          this.ledger.addLog(
-            "warn",
-            "zalo.photo_queued_retry",
-            `Gemini AI tạm bận khi đọc ảnh từ ${senderName} trong "${group.name}" (${ocrMsg}) — đã lưu ảnh cục bộ để tự động đọc lại sau 15 giây!`,
-            group.id
-          );
-          return;
-        }
+        let anyDataUpdated = false;
+        for (let idx = 0; idx < preparedItems.length; idx++) {
+          const item = preparedItems[idx];
+          const itemMsgId =
+            preparedItems.length > 1 && msgId ? `${msgId}#${idx}` : msgId || null;
 
-        if (msgId) this.ledger.markZaloMessageProcessed(msgId, zaloGroupId);
+          if (item.status === "download_failed") {
+            // NEVER silently drop! Persist into SQLite retry queue (retries over ~9 min automatically!)
+            this.ledger.enqueuePendingPhotoJob({
+              groupId: group.id,
+              zaloGroupId,
+              senderZaloId: senderUid,
+              senderName,
+              msgId: itemMsgId,
+              cliMsgId: photoCliMsgId,
+              caption: photoCaption,
+              quoteJson: photoQuote ? JSON.stringify(photoQuote) : null,
+              urls: item.urls,
+              lastError: "Tạm lỗi tải ảnh từ Zalo CDN",
+            });
+            this.ledger.addLog(
+              "warn",
+              "zalo.photo_queued_retry",
+              `Tạm chưa tải được ảnh từ Zalo CDN (${senderName} trong "${group.name}") — đã lưu hàng đợi tự thử lại để không mất bill/ảnh đậu!`,
+              group.id
+            );
+            continue;
+          }
 
-        if (result.replyText) {
-          await this.enqueueGroupReply(zaloGroupId, result.replyText, {
-            priority: true,
-            attachmentPath: result.attachmentPath ?? null,
-          });
-        }
-        if (result.extraReplies && result.extraReplies.length > 0) {
-          for (const extra of result.extraReplies) {
-            if (extra.replyText) {
-              await this.enqueueGroupReply(zaloGroupId, extra.replyText, {
-                priority: true,
-                attachmentPath: extra.attachmentPath ?? null,
-              });
+          if (item.status === "ocr_failed") {
+            const savedPath = this.saveRetryPhotoFile(item.downloaded.buffer, item.downloaded.ext);
+            this.ledger.enqueuePendingPhotoJob({
+              groupId: group.id,
+              zaloGroupId,
+              senderZaloId: senderUid,
+              senderName,
+              msgId: itemMsgId,
+              cliMsgId: photoCliMsgId,
+              caption: photoCaption,
+              quoteJson: photoQuote ? JSON.stringify(photoQuote) : null,
+              urls: item.urls,
+              localFilePath: savedPath,
+              originalExt: item.downloaded.ext,
+              lastError: item.error,
+            });
+            this.ledger.addLog(
+              "warn",
+              "zalo.photo_queued_retry",
+              `Gemini AI tạm bận khi đọc ảnh từ ${senderName} trong "${group.name}" (${item.error}) — đã lưu ảnh cục bộ để tự động đọc lại sau 15 giây!`,
+              group.id
+            );
+            continue;
+          }
+
+          let result;
+          try {
+            result = await this.processor.handleImageMessage({
+              group,
+              senderZaloId: senderUid,
+              senderName,
+              imageBuffer: item.downloaded.buffer,
+              originalExt: item.downloaded.ext,
+              botOwnZaloId: this.ownId,
+              sourceMessageId: itemMsgId,
+              sourceCliMsgId: photoCliMsgId,
+              caption: photoCaption,
+              quotedMessage: photoQuote,
+              preParsed: item.preParsed,
+              allowAiQrFallback: true,
+              silentPendingIfOnline: true,
+            });
+          } catch (ocrErr) {
+            const ocrMsg = ocrErr instanceof Error ? ocrErr.message : String(ocrErr);
+            const savedPath = this.saveRetryPhotoFile(item.downloaded.buffer, item.downloaded.ext);
+            this.ledger.enqueuePendingPhotoJob({
+              groupId: group.id,
+              zaloGroupId,
+              senderZaloId: senderUid,
+              senderName,
+              msgId: itemMsgId,
+              cliMsgId: photoCliMsgId,
+              caption: photoCaption,
+              quoteJson: photoQuote ? JSON.stringify(photoQuote) : null,
+              urls: item.urls,
+              localFilePath: savedPath,
+              originalExt: item.downloaded.ext,
+              lastError: ocrMsg,
+            });
+            this.ledger.addLog(
+              "warn",
+              "zalo.photo_queued_retry",
+              `Gemini AI tạm bận khi xử lý ảnh từ ${senderName} trong "${group.name}" (${ocrMsg}) — đã lưu ảnh cục bộ để tự động đọc lại sau 15 giây!`,
+              group.id
+            );
+            continue;
+          }
+
+          anyDataUpdated = true;
+          if (result.replyText) {
+            await this.enqueueGroupReply(zaloGroupId, result.replyText, {
+              priority: true,
+              attachmentPath: result.attachmentPath ?? null,
+            });
+          }
+          if (result.extraReplies && result.extraReplies.length > 0) {
+            for (const extra of result.extraReplies) {
+              if (extra.replyText) {
+                await this.enqueueGroupReply(zaloGroupId, extra.replyText, {
+                  priority: true,
+                  attachmentPath: extra.attachmentPath ?? null,
+                });
+              }
             }
           }
         }
-        this.emit("data_updated", { groupId: group.id });
+
+        if (msgId) this.ledger.markZaloMessageProcessed(msgId, zaloGroupId);
+        if (anyDataUpdated) {
+          this.emit("data_updated", { groupId: group.id });
+        }
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.ledger.addLog("error", "zalo.message_error", `Lỗi xử lý tin nhắn Zalo: ${msg}`);
+    } finally {
+      if (cursorSeq !== null) {
+        this.completeGroupCursor(cursorSeq);
+      }
     }
   }
 
@@ -2990,10 +3416,6 @@ export class ZaloBotManager extends EventEmitter {
       senderZaloId: q.ownerId ? String(q.ownerId) : null,
       photoUrl,
     };
-  }
-
-  private extractPhotoUrls(message: GroupMessage): string[] {
-    return extractPhotoUrlsFromAttachment(message.data.content, message.data.msgType);
   }
 
   private async downloadImage(
@@ -3082,11 +3504,17 @@ export class ZaloBotManager extends EventEmitter {
               return;
             }
 
-            // Priority replies (financial KC/bill settlements) use ultra-fast 250ms spacing;
-            // standard messages preserve configured anti-burst spacing (0ms when group was idle!)
+            const hasAttachment = Boolean(
+              item.attachmentPath && fs.existsSync(item.attachmentPath)
+            );
+
+            // Priority replies (financial KC/bill settlements) use fast 250ms spacing for text and gentle 550ms
+            // spacing when uploading back-to-back VietQR PNGs in a 5-7 photo burst so Zalo never flood-throttles!
             const { minMs, maxMs } = this.config.getBotDelayRange();
             const targetGap = item.priority
-              ? Math.min(250, minMs)
+              ? hasAttachment
+                ? Math.max(550, Math.min(800, minMs))
+                : Math.min(250, minMs)
               : minMs + Math.floor(Math.random() * Math.max(1, maxMs - minMs + 1));
             const lastSentAt = this.lastSentAtByGroup.get(item.zaloGroupId) ?? 0;
             const waitMs = Math.max(0, targetGap - (Date.now() - lastSentAt));
@@ -3096,10 +3524,6 @@ export class ZaloBotManager extends EventEmitter {
 
             const fingerprint = `${item.zaloGroupId}::${item.text.trim()}`;
             this.sentTextHashes.set(fingerprint, Date.now() + 60_000);
-
-            const hasAttachment = Boolean(
-              item.attachmentPath && fs.existsSync(item.attachmentPath)
-            );
 
             try {
               // 1. Send the text settlement/confirmation message first so the QR image appears directly BELOW it!

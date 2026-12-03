@@ -2125,7 +2125,7 @@ export class LedgerService {
       .prepare(
         `SELECT id, zalo_group_id, text, attachment_path, priority, attempts
          FROM zalo_outbox
-         WHERE status = 'pending' AND attempts < 12
+         WHERE status = 'pending' AND attempts < 24
          ORDER BY priority DESC, created_at ASC
          LIMIT ?`
       )
@@ -2161,7 +2161,7 @@ export class LedgerService {
         `UPDATE zalo_outbox
          SET attempts = attempts + 1,
              last_error = ?,
-             status = CASE WHEN attempts + 1 >= 12 THEN 'failed' ELSE 'pending' END
+             status = CASE WHEN attempts + 1 >= 24 THEN 'failed' ELSE 'pending' END
          WHERE id = ?`
       )
       .run(errorMsg.slice(0, 500), outboxId);

@@ -363,8 +363,8 @@ export async function executeWithRetry<T>(
 }
 
 export class GeminiBillParser {
-  // Max 3 parallel Gemini Vision + sharp pipelines -> fast throughput (~60-90 bills/min) with zero 429 bursts
-  private readonly ocrSemaphore = new AsyncSemaphore(3);
+  // Max 5 parallel Gemini Vision + sharp pipelines -> processes 5-7 photo bursts in ~6-8s with zero 429 bursts
+  private readonly ocrSemaphore = new AsyncSemaphore(5);
 
   constructor(private readonly config: ConfigService) {}
 

@@ -6,12 +6,16 @@ import test from "node:test";
 import {
   buildMissingPayoutStkReport,
   detectImageFormatFromBytes,
+  extractPhotoItemsFromAttachment,
   extractPhotoUrlFromHistoryMessage,
   extractPhotoUrlsFromAttachment,
+  InFlightCursorTracker,
   parseCheckMissingStkCommand,
   parseGlobalDebtReportCommand,
   parseScanHistoryStkCommand,
+  resolveZaloMessageDedupKey,
   sortHistoryMessagesNewestFirst,
+  ZaloBotManager,
 } from "../src/bot/zaloBot.js";
 import { AppDatabase } from "../src/db/database.js";
 import { matchOwnerBankAccount } from "../src/services/bankMatcher.js";
@@ -47,6 +51,7 @@ import { MessageProcessor } from "../src/services/messageProcessor.js";
 import {
   parsePoSingleMessageOrders,
   parsePoStandaloneAmountMessage,
+  PoOrderQrBuffer,
   splitVndForNapas247,
 } from "../src/services/poOrderQr.js";
 import {
@@ -6751,5 +6756,323 @@ test("Zero-miss Zalo reliability: HD/file photo extraction, magic-byte validatio
   } finally {
     db.close();
     fs.rmSync(tempUploads, { recursive: true, force: true });
+  }
+});
+
+test("Multi-photo burst (5-7 photos at once): album dedup, multi-item extraction, crash-safe cursor, 2-stage parallel OCR + strict FIFO ledger & PO multi-QR queue", async () => {
+  // 1. Album dedup when Zalo sends 7 photos with msgId="0" (truthy in JS!) & identical ts/cliMsgId
+  const albumKeys = new Set<string>();
+  for (let i = 0; i < 7; i++) {
+    const key = resolveZaloMessageDedupKey({
+      threadId: "z-grp-burst-7",
+      data: {
+        msgId: "0",
+        cliMsgId: "1764758400000",
+        ts: "1764758400000",
+        msgType: "chat.photo",
+        content: {
+          href: `https://f64-zpg-r.zdn.vn/album/photo-${i + 1}.jpg`,
+          params: JSON.stringify({
+            groupLayoutId: "99887766",
+            idInGroup: i,
+            totalItemInGroup: 7,
+            photoId: String(5000 + i),
+          }),
+        },
+      },
+    });
+    assert.ok(key && key !== "0");
+    albumKeys.add(key);
+  }
+  assert.equal(albumKeys.size, 7);
+
+  // 2. Multi-photo container extraction (`params.photos` holding 7 photos in 1 payload!)
+  const packedAlbum = extractPhotoItemsFromAttachment(
+    {
+      params: JSON.stringify({
+        photos: Array.from({ length: 7 }, (_, i) => ({
+          href: `https://f64-zpg-r.zdn.vn/packed/full-${i + 1}.jpg`,
+          thumb: `https://f64-zpg-r.zdn.vn/packed/thumb-${i + 1}.jpg`,
+        })),
+      }),
+    },
+    "chat.photo"
+  );
+  assert.equal(packedAlbum.length, 7);
+  assert.deepEqual(packedAlbum[0], [
+    "https://f64-zpg-r.zdn.vn/packed/full-1.jpg",
+    "https://f64-zpg-r.zdn.vn/packed/thumb-1.jpg",
+  ]);
+  assert.deepEqual(packedAlbum[6], [
+    "https://f64-zpg-r.zdn.vn/packed/full-7.jpg",
+    "https://f64-zpg-r.zdn.vn/packed/thumb-7.jpg",
+  ]);
+
+  // 3. Crash-safe watermark tracker (`InFlightCursorTracker`): NEVER jumps past unfinished earlier photos!
+  const tracker = new InFlightCursorTracker();
+  const seqs = Array.from({ length: 7 }, (_, i) =>
+    tracker.begin(`act-${i + 1}`, 1_764_758_400_000 + i * 10)
+  );
+  // Photos #4, #2, #6 finish early while #1 and #3 are still running -> watermark MUST stay null!
+  assert.equal(tracker.complete(seqs[3]), null);
+  assert.equal(tracker.complete(seqs[1]), null);
+  assert.equal(tracker.complete(seqs[5]), null);
+  // Photo #1 finishes -> watermark advances safely to #2 (since #2 already finished, stopped before #3!)
+  assert.deepEqual(tracker.complete(seqs[0]), {
+    actionId: "act-2",
+    tsMs: 1_764_758_400_010,
+  });
+  // Photo #3 finishes -> watermark jumps safely to #4!
+  assert.deepEqual(tracker.complete(seqs[2]), {
+    actionId: "act-4",
+    tsMs: 1_764_758_400_030,
+  });
+  // Remaining #5 & #7 finish -> watermark reaches #7!
+  assert.deepEqual(tracker.complete(seqs[4]), {
+    actionId: "act-6",
+    tsMs: 1_764_758_400_050,
+  });
+  assert.deepEqual(tracker.complete(seqs[6]), {
+    actionId: "act-7",
+    tsMs: 1_764_758_400_060,
+  });
+  assert.equal(tracker.pendingCount(), 0);
+
+  // 4. End-to-end 7-photo simultaneous burst through ZaloBotManager 2-stage pipeline:
+  //    - Parallel Stage 1 download + OCR (Photo #1 slow 85ms, Photos #2..#7 fast 15ms -> peakConcurrency >= 3!)
+  //    - Strict Stage 2 FIFO commit order 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 (exact running balance!)
+  //    - Plus partial failure test: 1 CDN fail + 1 OCR fail queued to SQLite without blocking other 5 photos!
+  const db = new AppDatabase(":memory:");
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zalokc-burst7-"));
+  const tempUploads = path.join(tempRoot, "uploads");
+  fs.mkdirSync(tempUploads, { recursive: true });
+  try {
+    const config = new ConfigService(db);
+    const ledger = new LedgerService(db);
+    const parser = new GeminiBillParser(config);
+    const processor = new MessageProcessor(ledger, config, parser, tempUploads);
+    const sessionPath = path.join(tempRoot, "zalo-session.json");
+    const bot = new ZaloBotManager(sessionPath, ledger, config, processor);
+
+    ledger.createOwnerBank({
+      bankName: "Techcombank",
+      accountName: "NGUYEN DUY TUNG",
+      accountNumber: "19036868686868",
+    });
+    const grp = ledger.upsertGroup({
+      zaloGroupId: "z-burst-group-1",
+      name: "CTV Burst 7 Anh",
+      isActive: true,
+      kcRate: 468,
+    });
+
+    const replies: string[] = [];
+    let activePreParse = 0;
+    let peakPreParse = 0;
+
+    // Mock downloadImage, preParseImageForGroup, and enqueueGroupReply cleanly
+    (bot as unknown as { downloadImage: (u: string | string[]) => Promise<{ buffer: Buffer; ext: string } | null> }).downloadImage =
+      async (urlOrUrls) => {
+        const first = Array.isArray(urlOrUrls) ? urlOrUrls[0] : urlOrUrls;
+        if (first.includes("fail-cdn")) return null;
+        await new Promise((r) => setTimeout(r, 8));
+        return { buffer: Buffer.from(`img-bytes-${first}`), ext: ".jpg" };
+      };
+
+    (processor as unknown as {
+      preParseImageForGroup: (
+        g: typeof grp,
+        buf: Buffer
+      ) => Promise<{ imageHash: string; skippedDuplicate: boolean; parsedAI?: ParsedBillAI }>;
+    }).preParseImageForGroup = async (_g, buf) => {
+      const label = buf.toString("utf8");
+      if (label.includes("fail-ocr")) {
+        throw new Error("503 Gemini overloaded");
+      }
+      activePreParse += 1;
+      peakPreParse = Math.max(peakPreParse, activePreParse);
+      try {
+        const idxMatch = label.match(/bill-(\d+)\.jpg/);
+        const idx = idxMatch ? Number(idxMatch[1]) : 1;
+        // Photo #1 deliberately takes longest (90ms) while #2..#7 finish fast (15ms)
+        await new Promise((r) => setTimeout(r, idx === 1 ? 90 : 15));
+        const amount = idx * 1_000_000;
+        return {
+          imageHash: `hash-${idx}`,
+          skippedDuplicate: false,
+          parsedAI: {
+            documentType: "transfer_bill",
+            isTransferBill: true,
+            transferStatus: "success",
+            amount,
+            currency: "VND",
+            bankName: "Techcombank",
+            senderName: "KHACH BURST",
+            senderAccount: null,
+            receiverName: "NGUYEN DUY TUNG",
+            receiverAccount: "19036868686868",
+            receiverBank: "Techcombank",
+            transactionCode: `FTBURST000${idx}`,
+            transferTime: `2026-12-03 17:00:0${idx}`,
+            memo: `Bill ${idx}`,
+            confidence: 0.98,
+            reasoning: `Valid bill #${idx}`,
+          },
+        };
+      } finally {
+        activePreParse -= 1;
+      }
+    };
+
+    (bot as unknown as { enqueueGroupReply: (gid: string, text: string) => Promise<void> }).enqueueGroupReply =
+      async (_gid, text) => {
+        replies.push(text);
+      };
+
+    // Fire 7 simultaneous GroupMessage events (just like Zalo album burst!)
+    const handleMsg = (bot as unknown as { handleIncomingMessage: (m: unknown) => Promise<void> })
+      .handleIncomingMessage.bind(bot);
+
+    const burstPromises = Array.from({ length: 7 }, (_, i) => {
+      const idx = i + 1;
+      return handleMsg({
+        type: 1, // ThreadType.Group
+        threadId: grp.zaloGroupId,
+        isSelf: false,
+        data: {
+          msgId: `burst-msg-${idx}`,
+          cliMsgId: `burst-cli-${idx}`,
+          actionId: `act-burst-${idx}`,
+          ts: String(1_764_758_500_000 + idx),
+          uidFrom: "u-client-burst",
+          dName: "Khách Burst",
+          msgType: "chat.photo",
+          content: {
+            href: `https://f64-zpg-r.zdn.vn/burst/bill-${idx}.jpg`,
+            thumb: `https://f64-zpg-r.zdn.vn/burst/thumb-${idx}.jpg`,
+          },
+        },
+      });
+    });
+
+    await Promise.all(burstPromises);
+
+    // Proof of parallel Stage-1 OCR AND strict Stage-2 FIFO ordering!
+    assert.ok(peakPreParse >= 3, `Expected parallel OCR concurrency >= 3, got ${peakPreParse}`);
+    assert.equal(replies.length, 7);
+    assert.equal(ledger.getCurrentBalance(grp.id), 28_000_000); // 1M+2M+3M+4M+5M+6M+7M
+    const expectedAmounts = [
+      "1.000.000",
+      "2.000.000",
+      "3.000.000",
+      "4.000.000",
+      "5.000.000",
+      "6.000.000",
+      "7.000.000",
+    ];
+    const expectedRunningBalances = [
+      "1.000.000",
+      "3.000.000",
+      "6.000.000",
+      "10.000.000",
+      "15.000.000",
+      "21.000.000",
+      "28.000.000",
+    ];
+    for (let i = 0; i < 7; i++) {
+      assert.ok(
+        replies[i].includes(`Nhận tiền: ${expectedAmounts[i]}`),
+        `Reply #${i + 1} wrong amount: ${replies[i]}`
+      );
+      assert.ok(
+        replies[i].includes(`Dư: ${expectedRunningBalances[i]}`),
+        `Reply #${i + 1} wrong running balance: ${replies[i]}`
+      );
+    }
+    assert.equal(ledger.getZaloLastGroupCursor().actionId, "act-burst-7");
+
+    // Partial failure inside a burst: 1 CDN error + 1 OCR error BOTH queued to SQLite while valid #8 succeeds!
+    const partialPromises = [
+      handleMsg({
+        type: 1,
+        threadId: grp.zaloGroupId,
+        isSelf: false,
+        data: {
+          msgId: "burst-fail-cdn",
+          actionId: "act-burst-8",
+          ts: "1764758500100",
+          uidFrom: "u-client-burst",
+          dName: "Khách Burst",
+          msgType: "chat.photo",
+          content: { href: "https://f64-zpg-r.zdn.vn/burst/fail-cdn.jpg" },
+        },
+      }),
+      handleMsg({
+        type: 1,
+        threadId: grp.zaloGroupId,
+        isSelf: false,
+        data: {
+          msgId: "burst-fail-ocr",
+          actionId: "act-burst-9",
+          ts: "1764758500101",
+          uidFrom: "u-client-burst",
+          dName: "Khách Burst",
+          msgType: "chat.photo",
+          content: { href: "https://f64-zpg-r.zdn.vn/burst/fail-ocr.jpg" },
+        },
+      }),
+      handleMsg({
+        type: 1,
+        threadId: grp.zaloGroupId,
+        isSelf: false,
+        data: {
+          msgId: "burst-ok-8",
+          actionId: "act-burst-10",
+          ts: "1764758500102",
+          uidFrom: "u-client-burst",
+          dName: "Khách Burst",
+          msgType: "chat.photo",
+          content: { href: "https://f64-zpg-r.zdn.vn/burst/bill-8.jpg" },
+        },
+      }),
+    ];
+    await Promise.all(partialPromises);
+    assert.equal(ledger.getCurrentBalance(grp.id), 36_000_000); // +8M succeeded without being blocked!
+    const queuedRetry = ledger.listDuePendingPhotoJobs(10, new Date(Date.now() + 60_000).toISOString());
+    assert.equal(queuedRetry.length, 2);
+    assert.ok(queuedRetry.some((j) => j.msgId === "burst-fail-cdn" && j.localFilePath === null));
+    assert.ok(queuedRetry.some((j) => j.msgId === "burst-fail-ocr" && Boolean(j.localFilePath)));
+
+    // 5. PO Multi-QR Queue: dropping 6 QR photos at once preserves ALL 6 in FIFO order (zero overwriting!)
+    const poBuf = new PoOrderQrBuffer();
+    for (let i = 1; i <= 6; i++) {
+      const res = poBuf.feedBank({
+        groupId: "g-po",
+        senderZaloId: "u-po-sender",
+        senderName: "Khách PO",
+        bank: {
+          bankCode: "ACB",
+          bankName: "ACB",
+          accountNumber: `25936200${i}`,
+          accountName: `NGUYEN VAN ${i}`,
+        },
+        msgIds: [`qr-msg-${i}`],
+      });
+      assert.equal(res, null);
+    }
+    for (let i = 1; i <= 6; i++) {
+      const paired = poBuf.feedAmount({
+        groupId: "g-po",
+        senderZaloId: "u-po-sender",
+        senderName: "Khách PO",
+        amountVnd: i * 10_000_000,
+      });
+      assert.ok(paired, `Expected QR #${i} to be preserved in FIFO queue`);
+      assert.equal(paired?.bank.accountNumber, `25936200${i}`);
+      assert.equal(paired?.amountVnd, i * 10_000_000);
+    }
+  } finally {
+    db.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });

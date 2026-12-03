@@ -153,6 +153,7 @@ export interface IncomingImageContext {
   caption?: string | null;
   quotedMessage?: QuotedMessageRef | null;
   preParsed?: ParsedBillAI;
+  allowAiQrFallback?: boolean;
   silentPendingIfOnline?: boolean;
   skipRemoteQr?: boolean;
 }
@@ -1994,6 +1995,41 @@ export class MessageProcessor {
     }
   }
 
+  /**
+   * Parallel-safe Stage 1 helper for multi-photo bursts (5-7+ photos sent at once):
+   *  - Computes SHA-256 hash and skips Gemini OCR immediately if exact image is already in DB.
+   *  - Otherwise runs Gemini Vision OCR (bounded by `ocrSemaphore`) WITHOUT mutating ledger state,
+   *    so Stage 2 can commit all 5-7 photos in strict FIFO arrival order with zero race conditions!
+   */
+  public async preParseImageForGroup(
+    group: Group,
+    imageBuffer: Buffer
+  ): Promise<{ imageHash: string; skippedDuplicate: boolean; parsedAI?: ParsedBillAI }> {
+    const imageHash = crypto.createHash("sha256").update(imageBuffer).digest("hex");
+    if (!group.isActive) {
+      return { imageHash, skippedDuplicate: true };
+    }
+    if (this.ledger.findDuplicateBill(group.id, { imageHash })) {
+      return { imageHash, skippedDuplicate: true };
+    }
+    if (this.bigo && this.bigo.findDuplicateOrder({ imageHash })) {
+      return { imageHash, skippedDuplicate: true };
+    }
+    const ownerBanks = this.ledger.listOwnerBanks();
+    const hintNames = Array.from(
+      new Set([
+        "Nguyễn Duy Tùng",
+        "Lê Diễm Nhi",
+        ...ownerBanks.filter((b) => b.isActive).map((b) => b.accountName),
+      ])
+    );
+    const parsedAI = await this.billParser.parseTransferBillImage(imageBuffer, {
+      groupName: group.name,
+      memberNames: hintNames,
+    });
+    return { imageHash, skippedDuplicate: false, parsedAI };
+  }
+
   public async handleImageMessage(ctx: IncomingImageContext): Promise<ProcessResult> {
     if (!ctx.group.isActive) {
       return { replyText: null, ignored: true };
@@ -2275,7 +2311,7 @@ export class MessageProcessor {
       // Special PO group ("CTV Tùng Nhi Ck") Case 3: QR photo + Amount (in either order, caption, or quote) -> generate exact-amount VietQR!
       if (!isBotSelf && isPoGroup(ctx.group)) {
         const decodedQr = await this.extractBankAccountFromQrImage(ctx.imageBuffer, {
-          allowAiFallback: !ctx.preParsed,
+          allowAiFallback: ctx.allowAiQrFallback ?? !ctx.preParsed,
         });
         if (decodedQr && !this.isOwnerBankAccountNumber(decodedQr.accountNumber)) {
           const aiNameMatchesAcc =
@@ -2325,7 +2361,7 @@ export class MessageProcessor {
 
       if (!isBotSelf && shouldEnableCustomerPayoutQr(ctx.group)) {
         const decodedQr = await this.extractBankAccountFromQrImage(ctx.imageBuffer, {
-          allowAiFallback: !ctx.preParsed,
+          allowAiFallback: ctx.allowAiQrFallback ?? !ctx.preParsed,
         });
         if (decodedQr) {
           const aiNameMatchesAcc =
