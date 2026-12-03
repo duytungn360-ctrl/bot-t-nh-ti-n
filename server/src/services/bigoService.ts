@@ -30,7 +30,7 @@ import {
 } from "./bigoCardImage.js";
 import type { ConfigService } from "./configService.js";
 import { formatNumber, formatSignedVnd } from "./format.js";
-import { isCtvOrBeanGroupName, type LedgerService } from "./ledger.js";
+import type { LedgerService } from "./ledger.js";
 
 export function isBeanEmojiGroup(groupName: string | null | undefined): boolean {
   return String(groupName || "").includes("🫘");
@@ -2095,7 +2095,8 @@ export class BigoService {
     beansAmount: number;
     orderTime?: string | null;
     portalOrderKey: string;
-  }): { id: string; group_id: string; verified_at: string | null } | null {
+  }): { id: string | null; group_id: string; verified_at: string | null } | null {
+    // Tier 1: Exact portal_order_key match
     const byKey = this.db
       .prepare(
         "SELECT id, group_id, verified_at FROM bigo_withdraw_orders WHERE portal_order_key = ? AND status = 'approved' LIMIT 1"
@@ -2105,22 +2106,26 @@ export class BigoService {
       | undefined;
     if (byKey) return byKey;
 
+    const cleanBigoId = card.bigoId.trim();
+    const candidates = this.db
+      .prepare(
+        `SELECT id, group_id, order_time, verified_at, created_at FROM bigo_withdraw_orders
+         WHERE status = 'approved'
+           AND LOWER(bigo_id) = LOWER(?)
+           AND ABS(usd_amount - ?) < 0.01
+         ORDER BY created_at DESC
+         LIMIT 15`
+      )
+      .all(cleanBigoId, card.usdAmount) as Array<{
+      id: string;
+      group_id: string;
+      order_time: string | null;
+      verified_at: string | null;
+      created_at: string;
+    }>;
+
+    // Tier 2: Exact second or exact minute order_time match
     if (card.orderTime?.trim()) {
-      const candidates = this.db
-        .prepare(
-          `SELECT id, group_id, order_time, verified_at FROM bigo_withdraw_orders
-           WHERE status = 'approved'
-             AND LOWER(bigo_id) = LOWER(?)
-             AND ABS(usd_amount - ?) < 0.01
-           ORDER BY created_at DESC
-           LIMIT 10`
-        )
-        .all(card.bigoId.trim(), card.usdAmount) as Array<{
-        id: string;
-        group_id: string;
-        order_time: string | null;
-        verified_at: string | null;
-      }>;
       const byMinute = candidates.find(
         (c) =>
           isOrderTimeMatching(card.orderTime, c.order_time, "exact") ||
@@ -2129,6 +2134,45 @@ export class BigoService {
       if (byMinute) {
         return { id: byMinute.id, group_id: byMinute.group_id, verified_at: byMinute.verified_at };
       }
+    }
+
+    // Tier 3: Timezone-offset / manual-approval safe match (±72h around card time, ONLY if unique single group!)
+    if (candidates.length > 0) {
+      const cardMs = parsePortalOrderTimeMs(card.orderTime);
+      const nearMatches =
+        cardMs !== null
+          ? candidates.filter((c) => {
+              const refMs =
+                parsePortalOrderTimeMs(c.order_time) ??
+                Date.parse(c.verified_at || c.created_at);
+              return Number.isFinite(refMs) && Math.abs(cardMs - refMs) <= 72 * 60 * 60_000;
+            })
+          : candidates;
+      const uniqueGroups = Array.from(new Set(nearMatches.map((c) => c.group_id)));
+      if (uniqueGroups.length === 1 && nearMatches[0]) {
+        return {
+          id: nearMatches[0].id,
+          group_id: nearMatches[0].group_id,
+          verified_at: nearMatches[0].verified_at,
+        };
+      }
+    }
+
+    // Tier 4: Unique historical active group fallback for this exact Bigo ID (0% wrong-group risk:
+    // ONLY matches when 100% of this Bigo ID's approved withdrawals belong to ONE single active group!)
+    const uniqueHistGroups = this.db
+      .prepare(
+        `SELECT DISTINCT o.group_id
+         FROM bigo_withdraw_orders o
+         JOIN groups g ON g.id = o.group_id
+         WHERE o.status = 'approved'
+           AND g.is_active = 1
+           AND LOWER(o.bigo_id) = LOWER(?)
+         LIMIT 2`
+      )
+      .all(cleanBigoId) as Array<{ group_id: string }>;
+    if (uniqueHistGroups.length === 1 && uniqueHistGroups[0]?.group_id) {
+      return { id: null, group_id: uniqueHistGroups[0].group_id, verified_at: null };
     }
 
     return null;
@@ -2346,19 +2390,23 @@ export class BigoService {
       const isForced = Boolean(row.force_remind_requested_at);
       if (!isForced) {
         if (!cfg.enabled) continue;
-        if (!withinQuiet) continue;
-        if (!isCtvOrBeanGroupName(group.name)) continue;
         if (excludedSet.has(group.id)) continue;
 
         const reminderCount = Number(row.reminder_count ?? 0);
         if (reminderCount >= cfg.maxReminders) continue;
 
         if (reminderCount === 0) {
-          const firstSeenMs = new Date(String(row.first_seen_at)).getTime();
-          if (!Number.isFinite(firstSeenMs) || nowMs - firstSeenMs < cfg.firstDelayMinutes * 60_000) {
-            continue;
+          // Lần 1 (thông báo đơn vừa về để idol bấm XÁC NHẬN ĐƠN): gửi 24/7 KHÔNG né khung giờ!
+          // Mặc định firstDelayMinutes = 0 -> thấy là báo NGAY LẬP TỨC!
+          if (cfg.firstDelayMinutes > 0) {
+            const firstSeenMs = new Date(String(row.first_seen_at)).getTime();
+            if (!Number.isFinite(firstSeenMs) || nowMs - firstSeenMs < cfg.firstDelayMinutes * 60_000) {
+              continue;
+            }
           }
         } else {
+          // Lần 2, Lần 3 (nhắc lại nếu idol vẫn quên): tôn trọng khung giờ 09:00–22:30 & giãn cách 6 tiếng
+          if (!withinQuiet) continue;
           const lastRemMs = row.last_reminded_at ? new Date(String(row.last_reminded_at)).getTime() : 0;
           if (!Number.isFinite(lastRemMs) || nowMs - lastRemMs < cfg.repeatIntervalMinutes * 60_000) {
             continue;
@@ -2686,16 +2734,27 @@ export class BigoService {
       .get(portalOrderKey) as Record<string, unknown> | undefined;
     const finalGroupId = updatedRow?.group_id ? String(updatedRow.group_id) : null;
     if (!finalGroupId) {
+      this.ledger.addLog(
+        "warn",
+        "bigo.immediate_remind_skipped",
+        `Chưa gửi thông báo xác nhận ngay cho ${bigoId} ($${formatUsdAmount(usdAmount)}): chưa khớp được nhóm Zalo nào trong sổ rút đậu (sẽ tự gửi ngay khi idol gửi bill vào Zalo!).`
+      );
       return { queued: false, reason: "awaiting_zalo_bill", portalOrderKey, queuedGroupsCount: 0, queuedOrdersCount: 0 };
     }
 
     const group = this.ledger.getGroupById(finalGroupId);
     const excludedSet = new Set(cfg.excludedGroupIds);
-    if (!group || !group.isActive || !isCtvOrBeanGroupName(group.name) || excludedSet.has(group.id)) {
-      // Clear force flag so ineligible/excluded groups aren't re-triggered
+    if (!group || !group.isActive || excludedSet.has(group.id)) {
+      // Clear force flag so inactive/excluded groups aren't re-triggered
       this.db
         .prepare("UPDATE bigo_unconfirmed_reminders SET force_remind_requested_at = NULL WHERE portal_order_key = ?")
         .run(portalOrderKey);
+      this.ledger.addLog(
+        "warn",
+        "bigo.immediate_remind_skipped",
+        `Chưa gửi thông báo xác nhận ngay cho ${bigoId} ($${formatUsdAmount(usdAmount)}): nhóm "${group?.name || finalGroupId}" đang tắt bot hoặc bị loại trừ nhắc.`,
+        group?.id
+      );
       return { queued: false, reason: "group_ineligible", portalOrderKey, queuedGroupsCount: 0, queuedOrdersCount: 0 };
     }
 
@@ -2719,37 +2778,53 @@ export class BigoService {
   }
 
   /**
-   * Handles the reverse-order race: if Extension already confirmed payment on Bigo BEFORE the idol
-   * sent their withdrawal bill to Zalo, immediately dispatch the 24/7 confirmation reminder as soon
-   * as that bill gets approved in Zalo!
+   * Handles the reverse-order race: if Extension already confirmed payment (or spotted an unconfirmed order)
+   * on Bigo BEFORE the idol sent their withdrawal bill to Zalo, immediately dispatch the 24/7 confirmation
+   * reminder as soon as that bill gets approved in Zalo!
    */
   public async triggerDeferredImmediateUnconfirmedForApprovedOrder(
     order: BigoWithdrawOrder,
     uploadsDir: string
   ): Promise<{ queued: boolean; queuedGroupsCount: number }> {
-    if (order.status !== "approved" || !order.portalOrderKey) {
+    if (order.status !== "approved") {
       return { queued: false, queuedGroupsCount: 0 };
     }
-    const row = this.db
-      .prepare(
-        `SELECT * FROM bigo_unconfirmed_reminders
-         WHERE portal_order_key = ?
-           AND status = 'tracking'
-           AND reminder_count = 0
-           AND force_remind_requested_at IS NOT NULL
-           AND group_id IS NULL
-         LIMIT 1`
-      )
-      .get(order.portalOrderKey) as Record<string, unknown> | undefined;
+    let row = order.portalOrderKey
+      ? (this.db
+          .prepare(
+            `SELECT * FROM bigo_unconfirmed_reminders
+             WHERE portal_order_key = ?
+               AND status = 'tracking'
+               AND reminder_count = 0
+               AND group_id IS NULL
+             LIMIT 1`
+          )
+          .get(order.portalOrderKey) as Record<string, unknown> | undefined)
+      : undefined;
+
+    if (!row) {
+      row = this.db
+        .prepare(
+          `SELECT * FROM bigo_unconfirmed_reminders
+           WHERE status = 'tracking'
+             AND reminder_count = 0
+             AND group_id IS NULL
+             AND LOWER(bigo_id) = LOWER(?)
+             AND ABS(usd_amount - ?) < 0.01
+           ORDER BY last_seen_at DESC
+           LIMIT 1`
+        )
+        .get(order.bigoId.trim(), order.usdAmount) as Record<string, unknown> | undefined;
+    }
     if (!row) return { queued: false, queuedGroupsCount: 0 };
 
     const res = await this.enqueueImmediateUnconfirmedAfterPaymentConfirm({
       uploadsDir,
-      bigoId: order.bigoId,
-      usdAmount: order.usdAmount,
-      beansAmount: order.beansAmount,
-      orderTime: order.orderTime,
-      portalOrderKey: order.portalOrderKey,
+      bigoId: String(row.bigo_id || order.bigoId),
+      usdAmount: Number(row.usd_amount ?? order.usdAmount),
+      beansAmount: Number(row.beans_amount ?? order.beansAmount),
+      orderTime: row.order_time ? String(row.order_time) : order.orderTime,
+      portalOrderKey: String(row.portal_order_key),
       portalNickname: order.portalNickname ?? (row.portal_nickname ? String(row.portal_nickname) : null),
       avatarUrl: row.avatar_url ? String(row.avatar_url) : null,
     });

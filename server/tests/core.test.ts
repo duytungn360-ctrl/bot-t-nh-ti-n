@@ -5444,10 +5444,10 @@ test("Bigo unconfirmed order auto-reminder: card crop + blank-frame fallback + m
     const processor = new MessageProcessor(ledger, config, parser, tempUploads, bcms, bigo);
     ledger.upsertAdmin({ zaloUserId: "u-tung", displayName: "Nguyễn Duy Tùng", role: "owner" });
 
-    // 1. Default reminder config matches exact requested message & safe defaults
+    // 1. Default reminder config matches exact requested message & instant 24/7 Lần 1 (0 min delay)
     const defCfg = config.getBigoUnconfirmedReminderConfig();
     assert.equal(defCfg.enabled, true);
-    assert.equal(defCfg.firstDelayMinutes, 120);
+    assert.equal(defCfg.firstDelayMinutes, 0);
     assert.equal(defCfg.repeatIntervalMinutes, 360);
     assert.equal(defCfg.maxReminders, 3);
     assert.equal(
@@ -5591,26 +5591,16 @@ test("Bigo unconfirmed order auto-reminder: card crop + blank-frame fallback + m
       },
     ];
 
-    // T0 = 14:00 local: first seen -> within 2h grace period -> dueKeys MUST be empty!
-    const t0 = new Date(2026, 11, 2, 14, 0, 0);
-    const sync0 = bigo.syncUnconfirmedSnapshot({ unconfirmed: portalCards, fullScan: true, now: t0 });
-    assert.equal(sync0.trackedCount, 4);
-    assert.deepEqual(sync0.dueKeys, []);
-
-    // Nighttime 02:30 (even > 12h after first seen!) -> outside 09:00–22:30 quiet hours -> dueKeys MUST be empty!
-    const tNight = new Date(2026, 11, 3, 2, 30, 0);
-    const syncNight = bigo.syncUnconfirmedSnapshot({
+    // Nighttime 02:30 AM (outside 09:00–22:30 quiet hours): Lần 1 (reminderCount=0) MUST be due IMMEDIATELY 24/7!
+    // Only the 3 matched orders are due (UNKNOWN_999 excluded!)
+    const tNightFirst = new Date(2026, 11, 3, 2, 30, 0);
+    const sync1 = bigo.syncUnconfirmedSnapshot({
       unconfirmed: portalCards,
       fullScan: true,
-      now: tNight,
+      now: tNightFirst,
     });
-    assert.equal(syncNight.withinQuietHours, false);
-    assert.deepEqual(syncNight.dueKeys, []);
-
-    // T1 = 16:05 local (2h05m after T0, daytime) -> ONLY the 3 matched CTV/🫘 orders are due (UNKNOWN_999 excluded!)
-    const t1 = new Date(2026, 11, 2, 16, 5, 0);
-    const sync1 = bigo.syncUnconfirmedSnapshot({ unconfirmed: portalCards, fullScan: true, now: t1 });
-    assert.equal(sync1.withinQuietHours, true);
+    assert.equal(sync1.trackedCount, 4);
+    assert.equal(sync1.withinQuietHours, false);
     assert.equal(sync1.dueKeys.length, 3);
     assert.equal(sync1.dueKeys.some((k) => k.includes("unknown_999")), false);
 
@@ -5646,6 +5636,17 @@ test("Bigo unconfirmed order auto-reminder: card crop + blank-frame fallback + m
       now: tTooSoon,
     });
     assert.deepEqual(syncTooSoon.dueKeys, []);
+
+    // Repeat Reminder #2 at 02:30 AM (even > 7 hours after Lần 1!) -> respects quiet hours -> dueKeys empty!
+    const tNightRepeat = new Date(Date.now() + 24 * 60 * 60_000);
+    tNightRepeat.setHours(2, 30, 0, 0);
+    const syncNightRepeat = bigo.syncUnconfirmedSnapshot({
+      unconfirmed: portalCards,
+      fullScan: true,
+      now: tNightRepeat,
+    });
+    assert.equal(syncNightRepeat.withinQuietHours, false);
+    assert.deepEqual(syncNightRepeat.dueKeys, []);
 
     // Synergy: Idol sends 2nd confirmation bill in 🫘 group -> IMMEDIATELY stops reminders for 983842816!
     const confirmBill = await processor.handleImageMessage({
@@ -6121,6 +6122,132 @@ test("Bigo official-review auto-follow-up config, Owner toggle, and audit loggin
     assert.equal(deferredTrigger.queued, true);
     const queuedLate = bigo.getNextPendingUnconfirmedQueueItem();
     assert.ok(queuedLate && queuedLate.portalOrderKeys.includes("late_bill_idol|60.00|2026-12-03 02:35:00"));
+    bigo.markUnconfirmedQueueItemSent(queuedLate!.id);
+
+    //  3d) Non-CTV/non-🫘 active group + manual-approval (missing order_time) + Tier 4 unique-group fallback!
+    const customNameGroup = ledger.upsertGroup({
+      zaloGroupId: "z-utmy-custom",
+      name: "Út My Rút Đậu", // Neither "CTV" nor "🫘"
+      isActive: true,
+      kcRate: 0,
+    });
+    const utMyManualOrder = bigo.createOrderFromBill({
+      group: customNameGroup,
+      senderZaloId: "u-utmy",
+      senderName: "Út My",
+      parsedAI: {
+        documentType: "bigo_bean_withdraw",
+        isTransferBill: false,
+        transferStatus: "unknown",
+        amount: null,
+        currency: "USD",
+        bankName: null,
+        senderName: null,
+        senderAccount: null,
+        receiverName: null,
+        receiverAccount: null,
+        receiverBank: null,
+        transactionCode: null,
+        transferTime: null, // Cropped screenshot without timestamp -> manually approved!
+        memo: null,
+        bigoId: "UtMy",
+        beansAmount: 10500,
+        usdAmount: 50,
+        bigoResellerName: "HỒ LY",
+        bigoOrderStatus: "under_review",
+        confidence: 0.96,
+        reasoning: "UtMy withdrawal bill",
+      },
+      imagePath: null,
+      imageHash: "hash-utmy-50",
+    });
+    bigo.reviewOrderManual(utMyManualOrder.id, {
+      status: "approved",
+      reviewerName: "Nguyễn Duy Tùng",
+    });
+
+    // Portal card has exact orderTime "2026-12-03 08:09:15" -> Tier 3 matches customNameGroup & queues 24/7!
+    const utMySync = bigo.syncUnconfirmedSnapshot({
+      unconfirmed: [
+        {
+          bigoId: "UtMy",
+          beansAmount: 10500,
+          usdAmount: 50,
+          orderTime: "2026-12-03 08:09:15",
+          portalStatus: "Hóa đơn chưa được xác nhận",
+          portalNickname: "Út My",
+        },
+      ],
+      fullScan: true,
+      now: new Date(2026, 11, 3, 2, 40, 0), // 02:40 AM!
+    });
+    assert.equal(utMySync.dueKeys.length, 1);
+    assert.ok(utMySync.dueKeys[0].includes("utmy|50.00|2026-12-03 08:09:15"));
+
+    // Tier 4 safety: if an idol withdrew in 2 DIFFERENT active groups, NEVER guess group (0% wrong-group risk!)
+    const gA = ledger.upsertGroup({ zaloGroupId: "z-multi-a", name: "🫘 Multi A", isActive: true });
+    const gB = ledger.upsertGroup({ zaloGroupId: "z-multi-b", name: "🫘 Multi B", isActive: true });
+    for (const [grp, h, usd] of [
+      [gA, "h-multi-1", 30],
+      [gB, "h-multi-2", 40],
+    ] as const) {
+      const mo = bigo.createOrderFromBill({
+        group: grp,
+        senderZaloId: "u-multi",
+        senderName: "Multi Idol",
+        parsedAI: {
+          documentType: "bigo_bean_withdraw",
+          isTransferBill: false,
+          transferStatus: "unknown",
+          amount: null,
+          currency: "USD",
+          bankName: null,
+          senderName: null,
+          senderAccount: null,
+          receiverName: null,
+          receiverAccount: null,
+          receiverBank: null,
+          transactionCode: null,
+          transferTime: "2026-12-01 10:00:00",
+          memo: null,
+          bigoId: "SHARED_IDOL_2G",
+          beansAmount: usd * 210,
+          usdAmount: usd,
+          bigoResellerName: "HỒ LY",
+          bigoOrderStatus: "under_review",
+          confidence: 0.95,
+          reasoning: "Multi group idol",
+        },
+        imagePath: null,
+        imageHash: h,
+      });
+      bigo.reviewOrderManual(mo.id, { status: "approved", reviewerName: "Admin" });
+    }
+    const multiSync = bigo.syncUnconfirmedSnapshot({
+      unconfirmed: [
+        {
+          bigoId: "SHARED_IDOL_2G",
+          beansAmount: 21000,
+          usdAmount: 100, // brand-new order not in ledger -> ambiguous between gA & gB -> MUST NOT match!
+          orderTime: "2026-12-03 09:00:00",
+          portalStatus: "Hóa đơn chưa được xác nhận",
+        },
+      ],
+      fullScan: false,
+      now: new Date(2026, 11, 3, 10, 0, 0),
+    });
+    assert.equal(multiSync.dueKeys.some((k) => k.includes("shared_idol_2g")), false);
+
+    // One-time legacy 120 -> 0 migration check
+    db.setSetting("bigo_rem_instant_first_v1", "");
+    db.setSetting(
+      "bigo_unconfirmed_reminder_config",
+      JSON.stringify({ enabled: true, firstDelayMinutes: 120 })
+    );
+    assert.equal(config.getBigoUnconfirmedReminderConfig().firstDelayMinutes, 0);
+    // Explicit custom delay after migration stays intact!
+    config.updateBigoUnconfirmedReminderConfig({ firstDelayMinutes: 30 });
+    assert.equal(config.getBigoUnconfirmedReminderConfig().firstDelayMinutes, 30);
   } finally {
     db.close();
     fs.rmSync(tempUploads, { recursive: true, force: true });

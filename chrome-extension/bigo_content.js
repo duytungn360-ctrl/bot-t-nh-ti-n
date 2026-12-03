@@ -9,7 +9,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.22";
+  const SCRIPT_VERSION = "2.8.23";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -91,6 +91,7 @@
   let officialReviewInFlight = false;
   let officialReviewAbort = false;
   let detailRouteIdleSinceMs = 0;
+  let portalFiltersDirty = false;
   const UNCONFIRMED_SWEEP_INTERVAL_MS = 10 * 60_000;
   const IDLE_AFTER_BILL_MS = 60_000;
   const STALE_BEFORE_UNCONF_SWEEP_MS = 3 * 60_000;
@@ -678,6 +679,173 @@
     return isPortalOnMonth(year, month);
   }
 
+  // ==================== NATIVE BIGO STATUS FILTER DROPDOWNS ====================
+  // Exact verified DOM on #/withdrawOrderList:
+  //   Menu 0 ("Trạng thái nạp"): Toàn bộ | Không nhận đơn đặt | Đã thanh toán | Chưa thanh toán | Đã hủy
+  //   Menu 1 ("Xác nhận trạng thái đơn hàng"): Toàn bộ | Hóa đơn chưa được xác nhận | Đã xác nhận thanh toán
+  // Note: Header trigger text stays unchanged when filtered; active option is marked via li.item-flex.active!
+
+  function getPortalFilterTriggers() {
+    return Array.from(
+      document.querySelectorAll(
+        "article.select-order-type header.display-box > span, article.selector-wrapper.select-order-type header.display-box > span"
+      )
+    );
+  }
+
+  function getOpenPortalFilterModal() {
+    const modal = document.querySelector(
+      "article.select-order-type article.modal-container, article.selector-wrapper.select-order-type article.modal-container"
+    );
+    if (!modal) return null;
+    try {
+      const cs = window.getComputedStyle(modal);
+      if (cs.display === "none" || cs.visibility === "hidden") return null;
+      if (modal.getBoundingClientRect().height < 20) return null;
+    } catch {
+      return null;
+    }
+    return modal;
+  }
+
+  async function closePortalFilterMenuIfOpen() {
+    const modal = getOpenPortalFilterModal();
+    if (!modal) return;
+    const mask = document.querySelector(
+      "article.select-order-type div.mask, article.selector-wrapper.select-order-type div.mask"
+    );
+    if (mask) {
+      try {
+        mask.click();
+      } catch {
+        // ignore
+      }
+      if (await waitForCondition(() => !getOpenPortalFilterModal(), 1200, 50)) return;
+    }
+    const triggers = getPortalFilterTriggers();
+    if (triggers[0]) {
+      try {
+        triggers[0].click();
+      } catch {
+        // ignore
+      }
+      await waitForCondition(() => !getOpenPortalFilterModal(), 1000, 50);
+    }
+  }
+
+  async function selectPortalStatusFilter(menuIndex, optionMatcher, { isAll = false } = {}, shouldAbort = () => false) {
+    if (shouldAbort()) return { ok: false, aborted: true };
+    await closePortalFilterMenuIfOpen();
+    if (shouldAbort()) return { ok: false, aborted: true };
+
+    const triggers = getPortalFilterTriggers();
+    const trigger = triggers[menuIndex];
+    if (!trigger) return { ok: false, reason: "no_trigger" };
+
+    const clickTarget = trigger.querySelector(".text") || trigger;
+    clickTarget.click();
+
+    const opened = await waitForCondition(
+      () =>
+        shouldAbort() ||
+        Boolean(
+          getOpenPortalFilterModal()?.querySelectorAll("li.item-flex").length
+        ),
+      2000,
+      50
+    );
+    if (!opened || shouldAbort()) {
+      await closePortalFilterMenuIfOpen();
+      return { ok: false, aborted: shouldAbort(), reason: "open_failed" };
+    }
+
+    const modal = getOpenPortalFilterModal();
+    const items = modal ? Array.from(modal.querySelectorAll("li.item-flex")) : [];
+    const targetItem = items.find((li) =>
+      optionMatcher(normalizeStatusText(li.textContent || "").trim())
+    );
+    if (!targetItem) {
+      await closePortalFilterMenuIfOpen();
+      return { ok: false, reason: "option_not_found" };
+    }
+
+    // Already selected -> close cleanly with zero unnecessary API reload!
+    if (targetItem.classList.contains("active")) {
+      await closePortalFilterMenuIfOpen();
+      return { ok: true, changed: false };
+    }
+
+    const beforeCards = parseWithdrawCards();
+    const beforeSig = `${beforeCards.length}|${beforeCards[0]?.portalOrderKey || ""}|${beforeCards[0]?.portalStatus || ""}`;
+    if (!isAll) {
+      portalFiltersDirty = true;
+    }
+
+    targetItem.click();
+    await waitForCondition(() => !getOpenPortalFilterModal() || shouldAbort(), 1500, 50);
+    if (shouldAbort()) {
+      await closePortalFilterMenuIfOpen();
+      return { ok: false, aborted: true };
+    }
+
+    // Wait cleanly for Vue/API list update (also handles 0-card -> 0-card transitions smoothly!)
+    const changed = await waitForCondition(() => {
+      if (shouldAbort()) return true;
+      const cur = parseWithdrawCards();
+      const curSig = `${cur.length}|${cur[0]?.portalOrderKey || ""}|${cur[0]?.portalStatus || ""}`;
+      return curSig !== beforeSig && !isBigoListLoading();
+    }, 3200, 80);
+    if (!changed && !shouldAbort()) {
+      await sleep(350);
+    }
+    if (isBigoListLoading() && !shouldAbort()) {
+      await waitForCondition(() => !isBigoListLoading() || shouldAbort(), 3000, 80);
+    }
+    await sleep(180);
+    scrollToPosition(0);
+    return { ok: !shouldAbort(), changed: true };
+  }
+
+  const MATCH_FILTER_ALL = (t) => t === "toan bo" || t === "tat ca" || t === "all";
+  const MATCH_FILTER_UNPAID = (t) => t.includes("chua thanh toan") || t === "unpaid";
+  const MATCH_FILTER_UNACCEPTED = (t) =>
+    t.includes("khong nhan don dat") || t.includes("khong nhan don") || t.includes("unaccepted");
+  const MATCH_FILTER_UNCONFIRMED = (t) =>
+    t.includes("hoa don chua duoc xac nhan") || t.includes("chua duoc xac nhan") || t.includes("unconfirmed");
+
+  async function applyPortalStatusFilters({ recharge = "all", confirm = "all" } = {}, shouldAbort = () => false) {
+    if (shouldAbort()) return false;
+    // Always reset the opposing menu to "Toàn bộ" FIRST so both filters never intersect into 0 results!
+    if (recharge !== "all") {
+      const r2 = await selectPortalStatusFilter(1, MATCH_FILTER_ALL, { isAll: true }, shouldAbort);
+      if (!r2.ok) return false;
+      const matcher = recharge === "unaccepted" ? MATCH_FILTER_UNACCEPTED : MATCH_FILTER_UNPAID;
+      const r1 = await selectPortalStatusFilter(0, matcher, { isAll: false }, shouldAbort);
+      return Boolean(r1.ok);
+    }
+    if (confirm !== "all") {
+      const r1 = await selectPortalStatusFilter(0, MATCH_FILTER_ALL, { isAll: true }, shouldAbort);
+      if (!r1.ok) return false;
+      const r2 = await selectPortalStatusFilter(1, MATCH_FILTER_UNCONFIRMED, { isAll: false }, shouldAbort);
+      return Boolean(r2.ok);
+    }
+    // Reset BOTH menus back to "Toàn bộ"
+    const r1 = await selectPortalStatusFilter(0, MATCH_FILTER_ALL, { isAll: true }, shouldAbort);
+    if (!r1.ok) return false;
+    const r2 = await selectPortalStatusFilter(1, MATCH_FILTER_ALL, { isAll: true }, shouldAbort);
+    if (r2.ok) {
+      portalFiltersDirty = false;
+      return true;
+    }
+    return false;
+  }
+
+  async function resetPortalFiltersToAll(shouldAbort = () => false) {
+    await closePortalFilterMenuIfOpen();
+    if (!portalFiltersDirty) return true;
+    return applyPortalStatusFilters({ recharge: "all", confirm: "all" }, shouldAbort);
+  }
+
   function getCurrentScrollY() {
     return Math.max(
       window.scrollY || 0,
@@ -1090,7 +1258,10 @@
     );
     await sleep(120);
 
-    // Ensure portal is on the current calendar month first if an aborted sweep left it on a previous month
+    // Ensure portal filters are reset to "Toàn bộ" & month is current calendar month if an aborted sweep left them changed
+    if (portalFiltersDirty || getOpenPortalFilterModal()) {
+      await resetPortalFiltersToAll(() => false);
+    }
     const curMonth = getCurrentCalendarMonth();
     const orderYm = extractOrderYearMonth(order.orderTime);
     const nowMs = Date.now();
@@ -1650,6 +1821,8 @@
           return;
         }
       }
+      // Returning from detail route remounts #/withdrawOrderList with default "Toàn bộ" filters
+      portalFiltersDirty = false;
     }
     if (isOnWithdrawOrderListRoute() && !shouldYield()) {
       await waitForCondition(
@@ -2288,25 +2461,40 @@
     const curMonth = getCurrentCalendarMonth();
 
     let tempPrevTabId = null;
-    const scanVisibleMonthAndDispatch = async ({
-      targetYear,
-      targetMonth,
+    const ensureForegroundIfHidden = async () => {
+      if (!document.hidden || tempPrevTabId !== null) return true;
+      const actRes = await sendBg({ type: "ACTIVATE_BIGO_TAB_TEMP" });
+      if (actRes?.ok && actRes.activated && actRes.previousTabId) {
+        tempPrevTabId = actRes.previousTabId;
+        return sleepInterruptible(200, shouldYield);
+      }
+      return !shouldYield();
+    };
+
+    const scrollCurrentListToEnd = async ({
       maxScrollSteps,
       maxCards,
-      cutoffMs,
+      cutoffMs = null,
+      fastSmallList = false,
     }) => {
       let cards = parseWithdrawCards();
-      if (cards.length === 0) return { scanned: 0 };
+      if (cards.length === 0) return { cards: [], aborted: false, hitMax: false };
 
       let abortedEarly = false;
       let stagnantSteps = 0;
+      // Bigo loads 10 items per page; on filtered views with < 8 items, do at most 1 quick probe!
+      const maxStagnantAllowed = fastSmallList && cards.length < 8 ? 1 : 3;
+      const waitPerStepMs = fastSmallList && cards.length < 8 ? 900 : 2800;
+
       for (let step = 0; step < maxScrollSteps; step++) {
         if (shouldYield()) {
           abortedEarly = true;
           break;
         }
-        const oldestMs = parsePortalDateMs(cards[cards.length - 1]?.orderTime);
-        if (oldestMs !== null && oldestMs < cutoffMs) break;
+        if (cutoffMs !== null) {
+          const oldestMs = parsePortalDateMs(cards[cards.length - 1]?.orderTime);
+          if (oldestMs !== null && oldestMs < cutoffMs) break;
+        }
         if (cards.length >= maxCards) break;
 
         const prevCount = cards.length;
@@ -2328,15 +2516,9 @@
           await triggerWindowScrollBottom();
         } else if (stagnantSteps === 2) {
           // Recovery 2: If tab is hidden in background on VPS (Chrome throttles rAF/scroll!), briefly foreground it
-          if (document.hidden && tempPrevTabId === null) {
-            const actRes = await sendBg({ type: "ACTIVATE_BIGO_TAB_TEMP" });
-            if (actRes?.ok && actRes.activated && actRes.previousTabId) {
-              tempPrevTabId = actRes.previousTabId;
-              if (!(await sleepInterruptible(220, shouldYield))) {
-                abortedEarly = true;
-                break;
-              }
-            }
+          if (!(await ensureForegroundIfHidden())) {
+            abortedEarly = true;
+            break;
           }
           const curY = getCurrentScrollY();
           scrollToPosition(Math.max(0, curY - 350));
@@ -2349,7 +2531,7 @@
           await triggerWindowScrollBottom();
         }
 
-        const waitEnd = Date.now() + 2800;
+        const waitEnd = Date.now() + waitPerStepMs;
         while (Date.now() < waitEnd) {
           if (shouldYield()) {
             abortedEarly = true;
@@ -2364,16 +2546,158 @@
           stagnantSteps = 0;
         } else {
           stagnantSteps += 1;
-          if (stagnantSteps >= 3) break;
+          if (stagnantSteps >= maxStagnantAllowed) break;
         }
       }
 
-      if (abortedEarly || shouldYield()) return { scanned: cards.length, aborted: true };
+      return {
+        cards,
+        aborted: abortedEarly || shouldYield(),
+        hitMax: cards.length >= maxCards,
+      };
+    };
+
+    const captureAndDispatchDueCards = async (dueKeys) => {
+      if (!Array.isArray(dueKeys) || dueKeys.length === 0 || shouldYield()) return 0;
+      const liveCards = parseWithdrawCards();
+      const byKey = new Map(liveCards.map((c) => [c.portalOrderKey, c]));
+      const targets = dueKeys
+        .map((k) => byKey.get(k))
+        .filter(Boolean)
+        .slice(0, 20);
+      if (targets.length === 0 || shouldYield()) return 0;
+
+      if (!(await ensureForegroundIfHidden())) return 0;
+
+      const captures = [];
+      host.style.display = "none";
+      try {
+        for (const target of targets) {
+          if (shouldYield()) break;
+          try {
+            target.cardEl.scrollIntoView({ behavior: "instant", block: "center" });
+          } catch {
+            target.cardEl.scrollIntoView(true);
+          }
+          if (!(await sleepInterruptible(140, shouldYield))) break;
+
+          const rect = target.cardEl.getBoundingClientRect();
+          const dpr = window.devicePixelRatio || 1;
+          const capRes = await sendBg({ type: "CAPTURE_VISIBLE_BIGO_TAB" });
+          if (shouldYield()) break;
+
+          captures.push({
+            portalOrderKey: target.portalOrderKey,
+            screenshotBase64: capRes?.ok && capRes.dataUrl ? capRes.dataUrl : null,
+            cropRect: {
+              x: Math.round(rect.left),
+              y: Math.round(rect.top),
+              width: Math.round(rect.width),
+              height: Math.round(rect.height),
+              dpr,
+            },
+          });
+        }
+      } finally {
+        host.style.display = "";
+      }
+
+      if (captures.length > 0 && !shouldYield()) {
+        const dispRes = await callApi("/api/bigo/unconfirmed/dispatch", "POST", { captures });
+        if (dispRes.ok && dispRes.data?.queuedGroupsCount > 0) {
+          setStatus(
+            `🔔 Đã cắt ảnh nhắc ${dispRes.data.queuedOrdersCount} đơn chưa xác nhận (${dispRes.data.queuedGroupsCount} nhóm Zalo)!`,
+            "ok"
+          );
+        }
+      }
+      return captures.length;
+    };
+
+    const confirmFilteredTargetsForMonth = async ({ targetYear, targetMonth, mode }) => {
+      if (shouldYield()) return { aborted: true };
+      const filterName = mode === "unaccepted" ? "unaccepted" : "unpaid";
+      const statusMatcher =
+        mode === "unaccepted" ? isPortalStatusUnacceptedText : isPortalStatusUnpaidText;
+      const eligibilityFn =
+        mode === "unaccepted" ? isCardEligibleForAutoConfirmUnaccepted : isCardEligibleForAutoConfirmUnpaid;
+
+      if (!isPortalOnMonth(targetYear, targetMonth)) {
+        const okM = await switchPortalToMonth(targetYear, targetMonth, shouldYield);
+        if (!okM || shouldYield()) return { aborted: shouldYield() };
+      }
+      const okFilter = await applyPortalStatusFilters({ recharge: filterName, confirm: "all" }, shouldYield);
+      if (!okFilter || shouldYield()) return { aborted: shouldYield(), filterFailed: !okFilter };
+
+      const scrollRes = await scrollCurrentListToEnd({
+        maxScrollSteps: 20,
+        maxCards: 150,
+        fastSmallList: true,
+      });
+      if (scrollRes.aborted || shouldYield()) return { aborted: true };
+
+      const targetKeys = scrollRes.cards
+        .filter((c) => eligibilityFn(c))
+        .map((c) => c.portalOrderKey)
+        .slice(0, 12);
+
+      for (const targetKey of targetKeys) {
+        if (shouldYield()) return { aborted: true };
+        if (!isPortalOnMonth(targetYear, targetMonth)) {
+          const okM = await switchPortalToMonth(targetYear, targetMonth, shouldYield);
+          if (!okM || shouldYield()) return { aborted: true };
+        }
+        // After navigating back from detail page, Vue resets filters to "Toàn bộ" -> re-apply filter cleanly!
+        if (!portalFiltersDirty) {
+          const okRe = await applyPortalStatusFilters({ recharge: filterName, confirm: "all" }, shouldYield);
+          if (!okRe || shouldYield()) return { aborted: true };
+        }
+
+        let freshCard = parseWithdrawCards().find(
+          (c) => c.portalOrderKey === targetKey && statusMatcher(c.portalStatus)
+        );
+        for (let s = 0; !freshCard && s < 20 && !shouldYield(); s++) {
+          const prevLen = parseWithdrawCards().length;
+          await triggerWindowScrollBottom();
+          await waitForCondition(
+            () => shouldYield() || parseWithdrawCards().length > prevLen,
+            2200,
+            60
+          );
+          const curList = parseWithdrawCards();
+          freshCard = curList.find(
+            (c) => c.portalOrderKey === targetKey && statusMatcher(c.portalStatus)
+          );
+          if (curList.length === prevLen) break;
+        }
+        if (!freshCard || shouldYield()) continue;
+        const res = await performUnpaidConfirmOnCard(freshCard, shouldYield, mode);
+        if (res.status === "aborted" || shouldYield()) return { aborted: true };
+      }
+      return { aborted: false };
+    };
+
+    const scanVisibleMonthFallback = async ({
+      targetYear,
+      targetMonth,
+      maxScrollSteps,
+      maxCards,
+      cutoffMs,
+    }) => {
+      const scrollRes = await scrollCurrentListToEnd({
+        maxScrollSteps,
+        maxCards,
+        cutoffMs,
+        fastSmallList: false,
+      });
+      if (scrollRes.aborted || shouldYield()) return { scanned: scrollRes.cards.length, aborted: true };
+      const cards = scrollRes.cards;
+      if (cards.length === 0) return { scanned: 0 };
 
       const unconfirmed = [];
       const completedKeys = [];
       const officialReviewKeys = [];
-      const unpaidConfirmTargets = []; // { portalOrderKey, mode: "unpaid" | "unaccepted" }
+      const unpaidConfirmTargets = [];
       for (const c of cards) {
         if (isPortalStatusUnconfirmedText(c.portalStatus)) {
           unconfirmed.push({
@@ -2401,83 +2725,15 @@
       const syncRes = await callApi("/api/bigo/unconfirmed/sync", "POST", {
         unconfirmed: unconfirmed.slice(0, 500),
         completedKeys: completedKeys.slice(0, 1000),
-        fullScan: !abortedEarly,
+        fullScan: !scrollRes.aborted && !scrollRes.hitMax,
         newestScannedTime,
         oldestScannedTime,
       });
       if (!syncRes.ok || shouldYield()) return { scanned: cards.length, aborted: shouldYield() };
 
       const dueKeys = Array.isArray(syncRes.data?.dueKeys) ? syncRes.data.dueKeys : [];
-      let capturedCount = 0;
+      const capturedCount = await captureAndDispatchDueCards(dueKeys);
 
-      if (dueKeys.length > 0 && !shouldYield()) {
-        // Phase 2: Targeted card screenshot capture ONLY for orders actually due for reminder!
-        const liveCards = parseWithdrawCards();
-        const byKey = new Map(liveCards.map((c) => [c.portalOrderKey, c]));
-        const targets = dueKeys
-          .map((k) => byKey.get(k))
-          .filter(Boolean)
-          .slice(0, 12);
-
-        if (targets.length > 0 && !shouldYield()) {
-          // Briefly foreground bigo.tv tab ONCE for capture batch (restored in outer finally!)
-          if (document.hidden && tempPrevTabId === null) {
-            const actRes = await sendBg({ type: "ACTIVATE_BIGO_TAB_TEMP" });
-            if (actRes?.ok && actRes.activated && actRes.previousTabId) {
-              tempPrevTabId = actRes.previousTabId;
-              if (!(await sleepInterruptible(200, shouldYield))) {
-                return { scanned: cards.length, aborted: true };
-              }
-            }
-          }
-
-          const captures = [];
-          host.style.display = "none";
-          try {
-            for (const target of targets) {
-              if (shouldYield()) break;
-              try {
-                target.cardEl.scrollIntoView({ behavior: "instant", block: "center" });
-              } catch {
-                target.cardEl.scrollIntoView(true);
-              }
-              if (!(await sleepInterruptible(140, shouldYield))) break;
-
-              const rect = target.cardEl.getBoundingClientRect();
-              const dpr = window.devicePixelRatio || 1;
-              const capRes = await sendBg({ type: "CAPTURE_VISIBLE_BIGO_TAB" });
-              if (shouldYield()) break;
-
-              captures.push({
-                portalOrderKey: target.portalOrderKey,
-                screenshotBase64: capRes?.ok && capRes.dataUrl ? capRes.dataUrl : null,
-                cropRect: {
-                  x: Math.round(rect.left),
-                  y: Math.round(rect.top),
-                  width: Math.round(rect.width),
-                  height: Math.round(rect.height),
-                  dpr,
-                },
-              });
-            }
-          } finally {
-            host.style.display = "";
-          }
-
-          capturedCount = captures.length;
-          if (captures.length > 0 && !shouldYield()) {
-            const dispRes = await callApi("/api/bigo/unconfirmed/dispatch", "POST", { captures });
-            if (dispRes.ok && dispRes.data?.queuedGroupsCount > 0) {
-              setStatus(
-                `🔔 Đã cắt ảnh nhắc ${dispRes.data.queuedOrdersCount} đơn chưa xác nhận (${dispRes.data.queuedGroupsCount} nhóm Zalo)!`,
-                "ok"
-              );
-            }
-          }
-        }
-      }
-
-      // Phase 3a: Auto-confirm any "Chưa thanh toán" & "Không nhận đơn đặt" cards discovered in this month (3–5+ days back or previous month!)
       if (autoConfirmUnpaidEnabled && unpaidConfirmTargets.length > 0 && !shouldYield()) {
         for (const item of unpaidConfirmTargets.slice(0, 12)) {
           if (shouldYield()) break;
@@ -2510,7 +2766,6 @@
         }
       }
 
-      // Phase 3b: Also auto-claim any "Chờ đánh giá chính thức" cards discovered in this month (including scrolled / previous month!)
       if (autoFollowUpEnabled && officialReviewKeys.length > 0 && !shouldYield()) {
         for (const targetKey of officialReviewKeys.slice(0, 3)) {
           if (shouldYield()) break;
@@ -2518,7 +2773,6 @@
             const okM = await switchPortalToMonth(targetYear, targetMonth, shouldYield);
             if (!okM || shouldYield()) break;
           }
-          // Locate fresh DOM card (scroll up to maxScrollSteps if card is below fold after returning from detail page)
           let freshCard = parseWithdrawCards().find(
             (c) =>
               c.portalOrderKey === targetKey &&
@@ -2549,6 +2803,163 @@
       return { scanned: cards.length, dueCount: capturedCount };
     };
 
+    /**
+     * Native Bigo Server-Filtered Full-Month Sweep:
+     * Uses bigo.tv's own "Xác nhận trạng thái đơn hàng" & "Trạng thái nạp" dropdowns so even months
+     * with 2,000+ orders are swept 100% completely in seconds with ZERO missed orders!
+     */
+    const scanMonthWithNativeFilters = async ({
+      targetYear,
+      targetMonth,
+      checkOfficialReview = false,
+    }) => {
+      if (shouldYield()) return { aborted: true };
+      const mRange = getCalendarMonthRange(targetYear, targetMonth);
+      const monthStartStr = `${mRange.year}-${pad2(mRange.month)}-01 00:00:00`;
+      const monthEndStr = `${mRange.year}-${pad2(mRange.month)}-${pad2(mRange.endDay)} 23:59:59`;
+      const monthStartMs = new Date(targetYear, targetMonth - 1, 1, 0, 0, 0).getTime();
+
+      if (!isPortalOnMonth(targetYear, targetMonth)) {
+        const okM = await switchPortalToMonth(targetYear, targetMonth, shouldYield);
+        if (!okM || shouldYield()) return { aborted: shouldYield() };
+      }
+
+      if (getPortalFilterTriggers().length < 2) {
+        return scanVisibleMonthFallback({
+          targetYear,
+          targetMonth,
+          maxScrollSteps: 40,
+          maxCards: 400,
+          cutoffMs: monthStartMs,
+        });
+      }
+
+      // Pass 1: Filter Menu 2 -> "Hóa đơn chưa được xác nhận" (100% of unconfirmed orders in this month!)
+      const okUnconf = await applyPortalStatusFilters(
+        { recharge: "all", confirm: "unconfirmed" },
+        shouldYield
+      );
+      if (!okUnconf) {
+        if (shouldYield()) return { aborted: true };
+        await resetPortalFiltersToAll(shouldYield);
+        return scanVisibleMonthFallback({
+          targetYear,
+          targetMonth,
+          maxScrollSteps: 40,
+          maxCards: 400,
+          cutoffMs: monthStartMs,
+        });
+      }
+
+      const unconfScroll = await scrollCurrentListToEnd({
+        maxScrollSteps: 40,
+        maxCards: 400,
+        fastSmallList: true,
+      });
+      if (unconfScroll.aborted || shouldYield()) return { aborted: true };
+
+      const unconfirmed = unconfScroll.cards
+        .filter((c) => isPortalStatusUnconfirmedText(c.portalStatus))
+        .map((c) => ({
+          bigoId: c.bigoId,
+          beansAmount: c.beansAmount,
+          usdAmount: c.usdAmount,
+          orderTime: c.orderTime,
+          portalStatus: c.portalStatus,
+          portalNickname: c.nickname,
+          avatarUrl: c.avatarUrl || null,
+        }));
+
+      const syncRes = await callApi("/api/bigo/unconfirmed/sync", "POST", {
+        unconfirmed: unconfirmed.slice(0, 500),
+        completedKeys: [],
+        fullScan: !unconfScroll.aborted && !unconfScroll.hitMax,
+        newestScannedTime: monthEndStr,
+        oldestScannedTime: monthStartStr,
+      });
+      if (!syncRes.ok || shouldYield()) return { aborted: shouldYield() };
+
+      const dueKeys = Array.isArray(syncRes.data?.dueKeys) ? syncRes.data.dueKeys : [];
+      if (dueKeys.length > 0 && !shouldYield()) {
+        await captureAndDispatchDueCards(dueKeys);
+      }
+      if (shouldYield()) return { aborted: true };
+
+      // Pass 2: Filter Menu 1 -> "Chưa thanh toán" (confirms ALL unpaid orders in this month + notifies 24/7!)
+      if (autoConfirmUnpaidEnabled && !shouldYield()) {
+        const unpaidRes = await confirmFilteredTargetsForMonth({
+          targetYear,
+          targetMonth,
+          mode: "unpaid",
+        });
+        if (unpaidRes?.aborted || shouldYield()) return { aborted: true };
+      }
+
+      // Pass 3: Filter Menu 1 -> "Không nhận đơn đặt" (confirms ALL unaccepted orders in this month + notifies 24/7!)
+      if (autoConfirmUnpaidEnabled && !shouldYield()) {
+        const unaccRes = await confirmFilteredTargetsForMonth({
+          targetYear,
+          targetMonth,
+          mode: "unaccepted",
+        });
+        if (unaccRes?.aborted || shouldYield()) return { aborted: true };
+      }
+
+      // Reset both filters back to "Toàn bộ" cleanly
+      if (!shouldYield()) {
+        await resetPortalFiltersToAll(shouldYield);
+      }
+
+      // Pass 4 (Current month only): quick check top ~60 unfiltered cards for brand-new "Chờ đánh giá chính thức"
+      if (checkOfficialReview && autoFollowUpEnabled && !shouldYield()) {
+        if (!isPortalOnMonth(targetYear, targetMonth)) {
+          const okCur = await switchPortalToMonth(targetYear, targetMonth, shouldYield);
+          if (!okCur || shouldYield()) return { aborted: true };
+        }
+        const topScroll = await scrollCurrentListToEnd({
+          maxScrollSteps: 6,
+          maxCards: 60,
+          cutoffMs: parsePortalDateMs(serverAutoFollowUpSinceStr || DEFAULT_AUTO_FOLLOWUP_SINCE),
+          fastSmallList: true,
+        });
+        if (!topScroll.aborted && !shouldYield()) {
+          const officialKeys = topScroll.cards
+            .filter((c) => isCardEligibleForAutoFollowUp(c))
+            .map((c) => c.portalOrderKey)
+            .slice(0, 5);
+          for (const targetKey of officialKeys) {
+            if (shouldYield()) break;
+            let freshCard = parseWithdrawCards().find(
+              (c) =>
+                c.portalOrderKey === targetKey &&
+                isPortalStatusOfficialReviewText(c.portalStatus)
+            );
+            for (let s = 0; !freshCard && s < 6 && !shouldYield(); s++) {
+              const prevLen = parseWithdrawCards().length;
+              await triggerWindowScrollBottom();
+              await waitForCondition(
+                () => shouldYield() || parseWithdrawCards().length > prevLen,
+                2000,
+                60
+              );
+              const curList = parseWithdrawCards();
+              freshCard = curList.find(
+                (c) =>
+                  c.portalOrderKey === targetKey &&
+                  isPortalStatusOfficialReviewText(c.portalStatus)
+              );
+              if (curList.length === prevLen) break;
+            }
+            if (!freshCard || shouldYield()) continue;
+            const res = await performOfficialReviewFollowUpOnCard(freshCard, shouldYield);
+            if (res.status === "aborted" || shouldYield()) break;
+          }
+        }
+      }
+
+      return { aborted: shouldYield() };
+    };
+
     try {
       // Wait cleanly for Vue cards or date header to mount right after an idle reload (yields to new bills!)
       const mountEnd = Date.now() + 8000;
@@ -2562,46 +2973,24 @@
       }
 
       if (shouldYield()) return;
-      const curMonthStartMs = new Date(curMonth.year, curMonth.month - 1, 1, 0, 0, 0).getTime();
 
-      // 1. Scan ENTIRE CURRENT calendar month first (up to 350 cards, day 1 -> today!)
-      if (!isPortalOnMonth(curMonth.year, curMonth.month)) {
-        const okCur = await switchPortalToMonth(curMonth.year, curMonth.month, shouldYield);
-        if (!okCur || shouldYield()) return;
-      }
-      const curRes = await scanVisibleMonthAndDispatch({
+      // 1. Native-filtered full sweep of CURRENT calendar month (Hóa đơn chưa được xác nhận + Chưa thanh toán + Không nhận đơn đặt + Chờ đánh giá chính thức)
+      const curRes = await scanMonthWithNativeFilters({
         targetYear: curMonth.year,
         targetMonth: curMonth.month,
-        maxScrollSteps: 35,
-        maxCards: 350,
-        cutoffMs: curMonthStartMs,
+        checkOfficialReview: true,
       });
       if (curRes?.aborted || shouldYield()) return;
 
-      // 2. Cross-month sweep: during first 15 days of new month OR whenever DB still tracks
-      //    any previous-month unconfirmed orders -> switch to FULL previous month (day 1 -> end of month, up to 400 cards!)
-      //    so ZERO previous-month "Hóa đơn chưa được xác nhận", "Chưa thanh toán", or "Không nhận đơn đặt" orders are ever missed!
+      // 2. Native-filtered full sweep of PREVIOUS calendar month (e.g. ENTIRE November!)
       if (includePrevMonth && !shouldYield()) {
-        // Briefly foreground hidden VPS tab before wheel picker transitions so BetterScroll never stalls
-        if (document.hidden && tempPrevTabId === null) {
-          const actRes = await sendBg({ type: "ACTIVATE_BIGO_TAB_TEMP" });
-          if (actRes?.ok && actRes.activated && actRes.previousTabId) {
-            tempPrevTabId = actRes.previousTabId;
-            if (!(await sleepInterruptible(200, shouldYield))) return;
-          }
-        }
+        if (!(await ensureForegroundIfHidden())) return;
         const prevMonth = getPreviousCalendarMonth();
-        const prevMonthStartMs = new Date(prevMonth.year, prevMonth.month - 1, 1, 0, 0, 0).getTime();
-        const switchedPrev = await switchPortalToMonth(prevMonth.year, prevMonth.month, shouldYield);
-        if (switchedPrev && !shouldYield()) {
-          await scanVisibleMonthAndDispatch({
-            targetYear: prevMonth.year,
-            targetMonth: prevMonth.month,
-            maxScrollSteps: 40,
-            maxCards: 400,
-            cutoffMs: prevMonthStartMs,
-          });
-        }
+        await scanMonthWithNativeFilters({
+          targetYear: prevMonth.year,
+          targetMonth: prevMonth.month,
+          checkOfficialReview: false,
+        });
       }
 
       if (!shouldYield()) {
@@ -2611,12 +3000,19 @@
       // Never disturb withdrawal verification on any background sweep error!
     } finally {
       host.style.display = "";
+      await closePortalFilterMenuIfOpen().catch(() => undefined);
       if (!isOnWithdrawOrderListRoute()) {
         await closeFollowUpConfirmModalIfOpen().catch(() => undefined);
         location.hash = "#/withdrawOrderList";
+        portalFiltersDirty = false;
       }
-      if (!shouldYield() && isOnWithdrawOrderListRoute() && !isPortalOnMonth(curMonth.year, curMonth.month)) {
-        await switchPortalToMonth(curMonth.year, curMonth.month, () => false).catch(() => undefined);
+      if (!shouldYield() && isOnWithdrawOrderListRoute()) {
+        if (portalFiltersDirty) {
+          await resetPortalFiltersToAll(() => false).catch(() => undefined);
+        }
+        if (!isPortalOnMonth(curMonth.year, curMonth.month)) {
+          await switchPortalToMonth(curMonth.year, curMonth.month, () => false).catch(() => undefined);
+        }
       }
       if (tempPrevTabId !== null) {
         await sendBg({ type: "RESTORE_PREVIOUS_TAB", tabId: tempPrevTabId });

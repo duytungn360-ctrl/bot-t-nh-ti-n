@@ -101,7 +101,7 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
   const [remAutoFollowUp, setRemAutoFollowUp] = useState(true);
   const [remAutoConfirmUnpaid, setRemAutoConfirmUnpaid] = useState(true);
   const [remAutoFollowUpSince, setRemAutoFollowUpSince] = useState("2026-12-02 20:36:00");
-  const [remFirstDelay, setRemFirstDelay] = useState("120");
+  const [remFirstDelay, setRemFirstDelay] = useState("0");
   const [remRepeatInterval, setRemRepeatInterval] = useState("360");
   const [remMaxCount, setRemMaxCount] = useState("3");
   const [remMessageText, setRemMessageText] = useState(
@@ -376,8 +376,8 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
     const firstMin = Number(remFirstDelay);
     const repeatMin = Number(remRepeatInterval);
     const maxCnt = Number(remMaxCount);
-    if (!Number.isFinite(firstMin) || firstMin < 10) {
-      onNotify("Độ trễ nhắc lần 1 tối thiểu 10 phút.", "error");
+    if (!Number.isFinite(firstMin) || firstMin < 0) {
+      onNotify("Độ trễ nhắc lần 1 tối thiểu 0 phút (0 = gửi ngay lập tức 24/7).", "error");
       return;
     }
     if (!Number.isFinite(repeatMin) || repeatMin < 30) {
@@ -935,7 +935,7 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
                 Tự động cắt ảnh &amp; nhắc đơn &ldquo;Hóa đơn chưa được xác nhận&rdquo;
               </h4>
               <p className="text-xs text-slate-500">
-                Luồng phụ ưu tiên thấp: chỉ quét khi rảnh bill rút đậu &ge; 60s, dừng tức thì nếu có bill mới. Khung giờ 09:00–22:30, giãn cách 25–45s/nhóm.
+                Lần 1 gửi <strong>ngay lập tức 24/7</strong> (không né giờ); lần 2–3 nhắc lại trong khung 09:00–22:30, giãn cách 25–45s/nhóm. Luồng quét ưu tiên thấp, nhường tức thì nếu có bill rút đậu mới.
               </p>
             </div>
           </div>
@@ -1062,10 +1062,10 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
 
           <div className="grid grid-cols-3 gap-2 lg:col-span-4">
             <div>
-              <label className="text-[11px] font-semibold text-slate-600">Lần 1 (phút)</label>
+              <label className="text-[11px] font-semibold text-slate-600">Lần 1 (phút, 0=ngay)</label>
               <input
                 type="number"
-                min={10}
+                min={0}
                 max={1440}
                 value={remFirstDelay}
                 onChange={(e) => {

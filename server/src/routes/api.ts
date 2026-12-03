@@ -1137,7 +1137,7 @@ export function createApiRouter(deps: {
           .string()
           .regex(/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?$/)
           .optional(),
-        firstDelayMinutes: z.number().min(10).max(1440).optional(),
+        firstDelayMinutes: z.number().min(0).max(1440).optional(),
         repeatIntervalMinutes: z.number().min(30).max(4320).optional(),
         maxReminders: z.number().min(1).max(10).optional(),
         quietStartHour: z.number().int().min(0).max(23).optional(),

@@ -26,6 +26,7 @@ const KEY_BIGO_PASSWORD_ENC = "bigo_login_password_enc";
 const KEY_BIGO_AUTO_RELOGIN = "bigo_auto_relogin";
 const KEY_BIGO_DEFAULT_BEAN_TIERS = "bigo_default_bean_rate_tiers";
 const KEY_BIGO_UNCONFIRMED_REMINDER_CFG = "bigo_unconfirmed_reminder_config";
+const KEY_BIGO_REM_INSTANT_FIRST_MIGRATED = "bigo_rem_instant_first_v1";
 const KEY_VIETQR_DEFAULT_NOTE = "vietqr_default_note";
 
 export const DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG: BigoUnconfirmedReminderConfig = {
@@ -33,7 +34,7 @@ export const DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG: BigoUnconfirmedReminderCo
   autoFollowUpOfficialReview: true,
   autoConfirmUnpaidOrder: true,
   autoFollowUpSince: "2026-12-02 20:36:00",
-  firstDelayMinutes: 120,
+  firstDelayMinutes: 0,
   repeatIntervalMinutes: 360,
   maxReminders: 3,
   quietStartHour: 9,
@@ -312,6 +313,18 @@ export class ConfigService {
     if (!raw) return { ...DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG };
     try {
       const p = JSON.parse(raw) as Partial<BigoUnconfirmedReminderConfig>;
+      // One-time upgrade migration: if legacy untouched default (120 min) was persisted,
+      // auto-upgrade it to 0 (instant 24/7 first notification) so existing VPS installs notify immediately!
+      if (
+        p.firstDelayMinutes === 120 &&
+        this.db.getSetting(KEY_BIGO_REM_INSTANT_FIRST_MIGRATED) !== "1"
+      ) {
+        p.firstDelayMinutes = 0;
+        this.db.setSetting(KEY_BIGO_UNCONFIRMED_REMINDER_CFG, JSON.stringify(p));
+        this.db.setSetting(KEY_BIGO_REM_INSTANT_FIRST_MIGRATED, "1");
+      } else if (this.db.getSetting(KEY_BIGO_REM_INSTANT_FIRST_MIGRATED) !== "1") {
+        this.db.setSetting(KEY_BIGO_REM_INSTANT_FIRST_MIGRATED, "1");
+      }
       const firstDelay = Number(p.firstDelayMinutes);
       const repeatInterval = Number(p.repeatIntervalMinutes);
       const maxRem = Number(p.maxReminders);
@@ -336,7 +349,7 @@ export class ConfigService {
               : p.autoFollowUpSince.trim()
             : DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG.autoFollowUpSince,
         firstDelayMinutes:
-          Number.isFinite(firstDelay) && firstDelay >= 10 && firstDelay <= 1440
+          Number.isFinite(firstDelay) && firstDelay >= 0 && firstDelay <= 1440
             ? Math.round(firstDelay)
             : DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG.firstDelayMinutes,
         repeatIntervalMinutes:
@@ -395,7 +408,7 @@ export class ConfigService {
           : cur.autoFollowUpSince,
       firstDelayMinutes:
         patch.firstDelayMinutes !== undefined && Number.isFinite(patch.firstDelayMinutes)
-          ? Math.min(1440, Math.max(10, Math.round(patch.firstDelayMinutes)))
+          ? Math.min(1440, Math.max(0, Math.round(patch.firstDelayMinutes)))
           : cur.firstDelayMinutes,
       repeatIntervalMinutes:
         patch.repeatIntervalMinutes !== undefined && Number.isFinite(patch.repeatIntervalMinutes)
