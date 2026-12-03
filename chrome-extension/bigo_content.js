@@ -849,14 +849,28 @@
       }
       await sleep(160);
 
-      // 1. Select Year (wheel 0)
+      // 1. Select Year (wheel 0) — and wait for Month column to rebuild across year rollovers
+      //    (e.g. Jan 2027 only shows month ["1"] until Year flips to 2026 -> rebuilds ["1".."12"]!)
       const okYear = await selectDateWheelValue(0, String(year), shouldAbort);
       if (!okYear || shouldAbort()) {
         await closeDatePickerIfOpen();
         if (shouldAbort()) return false;
         continue;
       }
+      await waitForCondition(() => {
+        if (shouldAbort()) return true;
+        const m = getOpenDatePickerModal();
+        const monthWheel = m ? m.querySelectorAll(".wheel-wrapper > .wheel")[1] : null;
+        if (!monthWheel) return false;
+        return Array.from(monthWheel.querySelectorAll("ul.wheel-scroll > li.wheel-item")).some(
+          (li) => (li.textContent || "").trim() === String(month)
+        );
+      }, 1500, 60);
       await sleep(180);
+      if (shouldAbort()) {
+        await closeDatePickerIfOpen();
+        return false;
+      }
 
       // Record Day wheel length BEFORE changing month so we detect Vue rebuilding valid days (e.g. 3 -> 30)
       const beforeDayCount = (() => {
@@ -3387,10 +3401,11 @@
         portalFiltersDirty = false;
       }
       if (!shouldYield() && isOnWithdrawOrderListRoute()) {
+        const liveCurMonth = getCurrentCalendarMonth();
         if (portalFiltersDirty) {
           await resetPortalFiltersToAll(() => false).catch(() => undefined);
         }
-        if (!isPortalOnMonth(curMonth.year, curMonth.month)) {
+        if (!isPortalOnMonth(liveCurMonth.year, liveCurMonth.month)) {
           await restorePortalToCurrentMonth(() => false, { allowReloadFallback: true }).catch(
             () => undefined
           );
