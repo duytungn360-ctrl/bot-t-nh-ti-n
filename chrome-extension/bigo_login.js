@@ -9,7 +9,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.21";
+  const SCRIPT_VERSION = "2.8.22";
   if (window.__zaloKcBigoLoginVersion === SCRIPT_VERSION) return;
   window.__zaloKcBigoLoginVersion = SCRIPT_VERSION;
 

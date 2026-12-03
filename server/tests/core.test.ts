@@ -6021,6 +6021,106 @@ test("Bigo official-review auto-follow-up config, Owner toggle, and audit loggin
             l.event === "bigo.auto_confirm_unaccepted_done" && l.message.includes("UNACC_IDOL_1")
         )
     );
+
+    // Stage 3 (Instant 24/7 post-payment notification — NO quiet hours, NO 2h delay!):
+    //  3a) At 02:30 AM (outside 09:00-22:30 quiet hours), confirming UNACC_IDOL_1 immediately queues a Zalo reminder PNG!
+    const nightAt230am = new Date(2026, 11, 3, 2, 30, 0);
+    const imm1 = await bigo.enqueueImmediateUnconfirmedAfterPaymentConfirm({
+      uploadsDir: tempUploads,
+      bigoId: "UNACC_IDOL_1",
+      usdAmount: 100,
+      beansAmount: 21000,
+      orderTime: "2026-12-02 23:30:00",
+      portalOrderKey: "unacc_idol_1|100.00|2026-12-02 23:30:00",
+      portalNickname: "Idol Unacc",
+      now: nightAt230am,
+    });
+    assert.equal(imm1.queued, true);
+    assert.equal(imm1.queuedGroupsCount, 1);
+    const queuedItem1 = bigo.getNextPendingUnconfirmedQueueItem();
+    assert.ok(queuedItem1);
+    assert.equal(queuedItem1?.zaloGroupId, "z-bean-unacc");
+    assert.equal(
+      queuedItem1?.messageText,
+      "Đơn này về rồi bấm XÁC NHẬN ĐƠN giúp em nhé. Em cảm ơn ạ! 🙏"
+    );
+    assert.ok(queuedItem1?.attachmentPath && fs.existsSync(queuedItem1.attachmentPath));
+
+    //  3b) Calling again for the SAME order is cleanly deduplicated (zero duplicate spam!)
+    const immDup = await bigo.enqueueImmediateUnconfirmedAfterPaymentConfirm({
+      uploadsDir: tempUploads,
+      bigoId: "UNACC_IDOL_1",
+      usdAmount: 100,
+      beansAmount: 21000,
+      orderTime: "2026-12-02 23:30:00",
+      portalOrderKey: "unacc_idol_1|100.00|2026-12-02 23:30:00",
+      now: nightAt230am,
+    });
+    assert.equal(immDup.queued, false);
+    bigo.markUnconfirmedQueueItemSent(queuedItem1!.id);
+
+    //  3c) Reverse-order race: payment confirmed BEFORE Zalo bill arrives -> triggers immediately once bill is approved!
+    const immBeforeBill = await bigo.enqueueImmediateUnconfirmedAfterPaymentConfirm({
+      uploadsDir: tempUploads,
+      bigoId: "LATE_BILL_IDOL",
+      usdAmount: 60,
+      beansAmount: 12600,
+      orderTime: "2026-12-03 02:35:00",
+      portalOrderKey: "late_bill_idol|60.00|2026-12-03 02:35:00",
+      portalNickname: "Late Idol",
+      now: nightAt230am,
+    });
+    assert.equal(immBeforeBill.queued, false);
+    assert.equal(immBeforeBill.reason, "awaiting_zalo_bill");
+
+    const lateBill = bigo.createOrderFromBill({
+      group: beanGrp,
+      senderZaloId: "u-late",
+      senderName: "Late Idol",
+      parsedAI: {
+        documentType: "bigo_bean_withdraw",
+        isTransferBill: false,
+        transferStatus: "unknown",
+        amount: null,
+        currency: "USD",
+        bankName: null,
+        senderName: null,
+        senderAccount: null,
+        receiverName: null,
+        receiverAccount: null,
+        receiverBank: null,
+        transactionCode: null,
+        transferTime: "2026-12-03 02:35:00",
+        memo: null,
+        bigoId: "LATE_BILL_IDOL",
+        beansAmount: 12600,
+        usdAmount: 60,
+        bigoResellerName: "HỒ LY",
+        bigoOrderStatus: "under_review",
+        confidence: 0.98,
+        reasoning: "Valid withdrawal bill",
+      },
+      imagePath: null,
+      imageHash: "hash-late-bill-1",
+    });
+    const approvedLate = bigo.submitVerificationResult(lateBill.id, {
+      verified: true,
+      bigoId: "LATE_BILL_IDOL",
+      beansAmount: 12600,
+      usdAmount: 60,
+      orderTime: "2026-12-03 02:35:00",
+      portalStatus: "Hóa đơn chưa được xác nhận",
+      portalNickname: "Late Idol",
+    });
+    assert.equal(approvedLate.order.status, "approved");
+
+    const deferredTrigger = await bigo.triggerDeferredImmediateUnconfirmedForApprovedOrder(
+      approvedLate.order,
+      tempUploads
+    );
+    assert.equal(deferredTrigger.queued, true);
+    const queuedLate = bigo.getNextPendingUnconfirmedQueueItem();
+    assert.ok(queuedLate && queuedLate.portalOrderKeys.includes("late_bill_idol|60.00|2026-12-03 02:35:00"));
   } finally {
     db.close();
     fs.rmSync(tempUploads, { recursive: true, force: true });

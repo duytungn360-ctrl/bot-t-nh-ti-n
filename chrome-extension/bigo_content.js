@@ -9,7 +9,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.21";
+  const SCRIPT_VERSION = "2.8.22";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -2082,11 +2082,63 @@
       );
       await sleepInterruptible(350, shouldYield);
 
-      setStatus(
-        `✅ Đã tự bấm xác nhận (${statusLabel}) → Đồng ý → Xác nhận cho ${card.bigoId} ($${card.usdAmount})!`,
-        "ok"
-      );
-      void callApi("/api/bigo/auto-followup/log", "POST", {
+      // Return to #/withdrawOrderList FIRST so we can capture the freshly-flipped "Hóa đơn chưa được xác nhận" card
+      // (and always stay ready for incoming withdrawal bills!). If card isn't visible or we yielded to a new bill,
+      // backend still renders a crisp 2x card with real avatar & notifies the idol immediately 24/7!
+      await returnToWithdrawOrderList(shouldYield).catch(() => undefined);
+
+      let screenshotBase64 = null;
+      let cropRect = null;
+      if (isOnWithdrawOrderListRoute() && !shouldYield()) {
+        await sleepInterruptible(260, shouldYield);
+        const updatedCard = parseWithdrawCards().find(
+          (c) =>
+            c.portalOrderKey === card.portalOrderKey &&
+            isPortalStatusUnconfirmedText(c.portalStatus)
+        );
+        if (updatedCard && !shouldYield()) {
+          let tempCapturePrevTabId = null;
+          host.style.display = "none";
+          try {
+            if (document.hidden) {
+              const actRes = await sendBg({ type: "ACTIVATE_BIGO_TAB_TEMP" });
+              if (actRes?.ok && actRes.activated && actRes.previousTabId) {
+                tempCapturePrevTabId = actRes.previousTabId;
+                await sleepInterruptible(180, shouldYield);
+              }
+            }
+            if (!shouldYield()) {
+              try {
+                updatedCard.cardEl.scrollIntoView({ behavior: "instant", block: "center" });
+              } catch {
+                updatedCard.cardEl.scrollIntoView(true);
+              }
+              if (await sleepInterruptible(140, shouldYield)) {
+                const rect = updatedCard.cardEl.getBoundingClientRect();
+                const dpr = window.devicePixelRatio || 1;
+                const capRes = await sendBg({ type: "CAPTURE_VISIBLE_BIGO_TAB" });
+                if (capRes?.ok && capRes.dataUrl) {
+                  screenshotBase64 = capRes.dataUrl;
+                  cropRect = {
+                    x: Math.round(rect.left),
+                    y: Math.round(rect.top),
+                    width: Math.round(rect.width),
+                    height: Math.round(rect.height),
+                    dpr,
+                  };
+                }
+              }
+            }
+          } finally {
+            host.style.display = "";
+            if (tempCapturePrevTabId !== null) {
+              await sendBg({ type: "RESTORE_PREVIOUS_TAB", tabId: tempCapturePrevTabId });
+            }
+          }
+        }
+      }
+
+      const logRes = await callApi("/api/bigo/auto-followup/log", "POST", {
         actionType,
         bigoId: card.bigoId,
         usdAmount: card.usdAmount,
@@ -2094,8 +2146,19 @@
         orderTime: card.orderTime,
         portalOrderKey: card.portalOrderKey,
         portalNickname: card.nickname,
+        avatarUrl: card.avatarUrl || null,
+        screenshotBase64,
+        cropRect,
         succeeded: true,
       });
+
+      const notifiedNow = Boolean(logRes?.ok && logRes.data?.immediateReminder?.queued);
+      setStatus(
+        notifiedNow
+          ? `✅ Đã xác nhận (${statusLabel}) & gửi nhắc idol xác nhận NGAY cho ${card.bigoId} ($${card.usdAmount})!`
+          : `✅ Đã tự bấm xác nhận (${statusLabel}) → Đồng ý → Xác nhận cho ${card.bigoId} ($${card.usdAmount})!`,
+        "ok"
+      );
       return { status: "confirmed" };
     } catch (err) {
       locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
@@ -2119,7 +2182,9 @@
           portalOrderKey: claimKey,
         });
       }
-      await returnToWithdrawOrderList(shouldYield).catch(() => undefined);
+      if (!isOnWithdrawOrderListRoute()) {
+        await returnToWithdrawOrderList(shouldYield).catch(() => undefined);
+      }
     }
   }
 

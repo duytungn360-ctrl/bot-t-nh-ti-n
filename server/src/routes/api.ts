@@ -1384,6 +1384,14 @@ export function createApiRouter(deps: {
             })
             .catch(() => undefined);
         }
+        if (result.order.status === "approved") {
+          const deferred = await bigo
+            .triggerDeferredImmediateUnconfirmedForApprovedOrder(result.order, uploadsDir)
+            .catch(() => ({ queued: false, queuedGroupsCount: 0 }));
+          if (deferred.queuedGroupsCount > 0) {
+            zaloBot.triggerUnconfirmedReminderWorker();
+          }
+        }
         return { ...result, qrUrl };
       });
       if (!payload) {
@@ -1408,8 +1416,18 @@ export function createApiRouter(deps: {
     });
   });
 
-  router.post("/bigo/auto-followup/log", requireBridgeToken, (req, res) => {
+  router.post("/bigo/auto-followup/log", requireBridgeToken, async (req, res) => {
     try {
+      const cropRectSchema = z
+        .object({
+          x: z.number(),
+          y: z.number(),
+          width: z.number(),
+          height: z.number(),
+          dpr: z.number().optional(),
+        })
+        .nullable()
+        .optional();
       const schema = z.object({
         actionType: z.enum(["official_review", "confirm_payment", "confirm_unaccepted"]).optional(),
         bigoId: z.string().min(1),
@@ -1418,13 +1436,48 @@ export function createApiRouter(deps: {
         orderTime: z.string().nullable().optional(),
         portalOrderKey: z.string().nullable().optional(),
         portalNickname: z.string().nullable().optional(),
+        avatarUrl: z.string().nullable().optional(),
+        screenshotBase64: z.string().nullable().optional(),
+        cropRect: cropRectSchema,
         succeeded: z.boolean(),
         alreadyClaimed: z.boolean().optional(),
         detail: z.string().max(300).nullable().optional(),
       });
       const body = schema.parse(req.body);
       bigo.recordAutoFollowUpResult(body);
-      res.json({ ok: true });
+
+      let immediateReminder: { queued: boolean; reason?: string; queuedGroupsCount: number } | null =
+        null;
+      if (
+        body.succeeded &&
+        (body.actionType === "confirm_payment" || body.actionType === "confirm_unaccepted")
+      ) {
+        try {
+          immediateReminder = await bigo.enqueueImmediateUnconfirmedAfterPaymentConfirm({
+            uploadsDir,
+            bigoId: body.bigoId,
+            usdAmount: body.usdAmount,
+            beansAmount: body.beansAmount,
+            orderTime: body.orderTime,
+            portalOrderKey: body.portalOrderKey,
+            portalNickname: body.portalNickname,
+            avatarUrl: body.avatarUrl,
+            screenshotBase64: body.screenshotBase64,
+            cropRect: body.cropRect,
+          });
+          if (immediateReminder.queuedGroupsCount > 0) {
+            zaloBot.triggerUnconfirmedReminderWorker();
+          }
+        } catch (err) {
+          ledger.addLog(
+            "warn",
+            "bigo.immediate_remind_error",
+            `Lỗi tạo nhắc xác nhận ngay sau thanh toán cho ${body.bigoId}: ${errorMessage(err)}`
+          );
+        }
+      }
+
+      res.json({ ok: true, immediateReminder });
     } catch (err) {
       res.status(400).json({ error: errorMessage(err) });
     }
@@ -1546,6 +1599,14 @@ export function createApiRouter(deps: {
               attachmentPath,
             })
             .catch(() => undefined);
+        }
+        if (result.order.status === "approved") {
+          const deferred = await bigo
+            .triggerDeferredImmediateUnconfirmedForApprovedOrder(result.order, uploadsDir)
+            .catch(() => ({ queued: false, queuedGroupsCount: 0 }));
+          if (deferred.queuedGroupsCount > 0) {
+            zaloBot.triggerUnconfirmedReminderWorker();
+          }
         }
         return { ...result, qrUrl };
       });
