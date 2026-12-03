@@ -1564,6 +1564,7 @@ export function createApiRouter(deps: {
         portalNickname: z.string().nullable().optional(),
         reason: z.string().nullable().optional(),
         matchedCards: z.array(candidateCardSchema).max(30).optional(),
+        pageLoadedAtMs: z.number().nullable().optional(),
       });
       const body = schema.parse(req.body);
       const orderId = String(req.params.orderId);

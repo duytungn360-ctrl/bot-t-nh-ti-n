@@ -716,11 +716,13 @@ export class BigoService {
       portalNickname?: string | null;
       reason?: string | null;
       matchedCards?: BigoPortalCandidateCard[];
+      pageLoadedAtMs?: number | null;
     }
   ): {
     order: BigoWithdrawOrder;
     entry: LedgerEntry | null;
     zaloReplyText: string | null;
+    needsReload?: boolean;
   } {
     const order = this.getOrderByIdOrCode(orderId);
     if (!order) {
@@ -1018,7 +1020,33 @@ export class BigoService {
 
       // Case 2: EVERY matching valid card on bigo.tv is ALREADY PAID in DB!
       if (unpaidCandidates.length === 0) {
+        // CONTINUOUS WITHDRAWAL SAFETY GUARD:
+        // If an idol withdraws the SAME amount twice back-to-back while bigo.tv still shows a stale DOM
+        // loaded BEFORE this new bill arrived, the stale DOM only contains Card #1 (already paid!).
+        // Request ONE fresh reload before EVER declaring duplicate on a non-confirmation bill!
+        const orderCreatedMs = Date.parse(order.createdAt);
+        const isStaleDom =
+          typeof result.pageLoadedAtMs === "number" &&
+          Number.isFinite(result.pageLoadedAtMs) &&
+          Number.isFinite(orderCreatedMs) &&
+          result.pageLoadedAtMs < orderCreatedMs + 1500;
         const paidCard = paidCandidates[0];
+        const explicitTimeMatchedPaid = Boolean(
+          order.orderTime?.trim() &&
+            paidCandidates.some(
+              (c) =>
+                isOrderTimeMatching(order.orderTime, c.orderTime, "exact") ||
+                isOrderTimeMatching(order.orderTime, c.orderTime, "minute")
+            )
+        );
+        if (isStaleDom && aiOrderStatus !== "completed" && !explicitTimeMatchedPaid) {
+          return {
+            order,
+            entry: null,
+            zaloReplyText: null,
+            needsReload: true,
+          };
+        }
         const isConfirmationBill =
           aiOrderStatus === "completed" ||
           (aiOrderStatus !== "under_review" && isPortalStatusCompleted(paidCard.portalStatus));
@@ -2392,12 +2420,22 @@ export class BigoService {
         if (!cfg.enabled) continue;
         if (excludedSet.has(group.id)) continue;
 
+        const ONE_DAY_MS = 24 * 60 * 60_000;
         const reminderCount = Number(row.reminder_count ?? 0);
-        if (reminderCount >= cfg.maxReminders) continue;
+        const dailyWindowStartMs = row.daily_window_start
+          ? new Date(String(row.daily_window_start)).getTime()
+          : NaN;
+        const inActiveDailyWindow =
+          Number.isFinite(dailyWindowStartMs) && nowMs - dailyWindowStartMs < ONE_DAY_MS;
+        const effectiveDailyCount = inActiveDailyWindow
+          ? Number(row.daily_reminder_count ?? 0)
+          : 0;
+
+        // Tối đa 3 lần / 1 ngày (chu kỳ 24h tính từ lần thông báo đầu tiên trong ngày!)
+        if (effectiveDailyCount >= cfg.maxReminders) continue;
 
         if (reminderCount === 0) {
-          // Lần 1 (thông báo đơn vừa về để idol bấm XÁC NHẬN ĐƠN): gửi 24/7 KHÔNG né khung giờ!
-          // Mặc định firstDelayMinutes = 0 -> thấy là báo NGAY LẬP TỨC!
+          // Lần 1: gửi NGAY LẬP TỨC 24/7 (firstDelayMinutes = 0, không né giờ!)
           if (cfg.firstDelayMinutes > 0) {
             const firstSeenMs = new Date(String(row.first_seen_at)).getTime();
             if (!Number.isFinite(firstSeenMs) || nowMs - firstSeenMs < cfg.firstDelayMinutes * 60_000) {
@@ -2405,8 +2443,8 @@ export class BigoService {
             }
           }
         } else {
-          // Lần 2, Lần 3 (nhắc lại nếu idol vẫn quên): tôn trọng khung giờ 09:00–22:30 & giãn cách 6 tiếng
-          if (!withinQuiet) continue;
+          // Lần 2, Lần 3 trong ngày (và lặp lại chu kỳ mới sau 24h nếu vẫn chưa xác nhận):
+          // cứ 2 tiếng (repeatIntervalMinutes = 120p) 1 lần kể từ lần báo trước, 24/7 không né giờ!
           const lastRemMs = row.last_reminded_at ? new Date(String(row.last_reminded_at)).getTime() : 0;
           if (!Number.isFinite(lastRemMs) || nowMs - lastRemMs < cfg.repeatIntervalMinutes * 60_000) {
             continue;
@@ -2861,13 +2899,14 @@ export class BigoService {
     };
   }
 
-  public markUnconfirmedQueueItemSent(itemId: string): void {
+  public markUnconfirmedQueueItemSent(itemId: string, nowDate = new Date()): void {
     const row = this.db
       .prepare("SELECT * FROM bigo_unconfirmed_queue WHERE id = ? LIMIT 1")
       .get(itemId) as Record<string, unknown> | undefined;
     if (!row) return;
-    const now = new Date().toISOString();
-    const cfg = this.config.getBigoUnconfirmedReminderConfig();
+    const nowMs = nowDate.getTime();
+    const now = nowDate.toISOString();
+    const ONE_DAY_MS = 24 * 60 * 60_000;
     let keys: string[] = [];
     try {
       keys = JSON.parse(String(row.portal_order_keys_json || "[]")) as string[];
@@ -2883,18 +2922,30 @@ export class BigoService {
         )
         .run(now, itemId);
 
+      const getCurRem = this.db.prepare(
+        "SELECT daily_window_start, daily_reminder_count FROM bigo_unconfirmed_reminders WHERE portal_order_key = ? LIMIT 1"
+      );
       const updateRem = this.db.prepare(
         `UPDATE bigo_unconfirmed_reminders
          SET reminder_count = reminder_count + 1,
              last_reminded_at = ?,
+             daily_window_start = ?,
+             daily_reminder_count = ?,
              last_image_path = COALESCE(?, last_image_path),
-             status = CASE WHEN reminder_count + 1 >= ? THEN 'maxed_out' ELSE status END,
+             status = 'tracking',
              updated_at = ?
-         WHERE portal_order_key = ? AND status = 'tracking'`
+         WHERE portal_order_key = ? AND status IN ('tracking', 'maxed_out')`
       );
       const imgPath = row.attachment_path ? String(row.attachment_path) : null;
       for (const k of keys) {
-        updateRem.run(now, imgPath, cfg.maxReminders, now, k);
+        const cur = getCurRem.get(k) as
+          | { daily_window_start: string | null; daily_reminder_count: number | null }
+          | undefined;
+        const winStartMs = cur?.daily_window_start ? Date.parse(cur.daily_window_start) : NaN;
+        const inSameDayWindow = Number.isFinite(winStartMs) && nowMs - winStartMs < ONE_DAY_MS;
+        const nextWindowStart = inSameDayWindow ? String(cur!.daily_window_start) : now;
+        const nextDailyCount = inSameDayWindow ? Number(cur?.daily_reminder_count ?? 0) + 1 : 1;
+        updateRem.run(now, nextWindowStart, nextDailyCount, imgPath, now, k);
       }
       this.db.exec("COMMIT");
     } catch (err) {
@@ -2938,21 +2989,18 @@ export class BigoService {
     const active = this.listUnconfirmedReminders({ status: ["tracking", "maxed_out"], limit: 40 });
     const statusHeader = cfg.enabled ? "🟢 Đang BẬT tự động nhắc" : "⏸️ Đang TẮT tự động nhắc";
     if (active.length === 0) {
-      return `✅ Hiện không có đơn Bigo nào đang treo "Hóa đơn chưa được xác nhận".\n${statusHeader} (lần 1 sau ${cfg.firstDelayMinutes}p, lặp ${cfg.repeatIntervalMinutes}p, tối đa ${cfg.maxReminders} lần).`;
+      return `✅ Hiện không có đơn Bigo nào đang treo "Hóa đơn chưa được xác nhận".\n${statusHeader} (24/7, lặp ${cfg.repeatIntervalMinutes}p, tối đa ${cfg.maxReminders} lần/ngày).`;
     }
 
     const lines = [
       `🔔 ĐƠN BIGO CHƯA ĐƯỢC XÁC NHẬN (${active.length} đơn)`,
-      `${statusHeader} • ${String(cfg.quietStartHour).padStart(2, "0")}:00–${String(cfg.quietEndHour).padStart(2, "0")}:${String(cfg.quietEndMinute).padStart(2, "0")}`,
+      `${statusHeader} • 24/7 • cách ${cfg.repeatIntervalMinutes}p • tối đa ${cfg.maxReminders} lần/ngày`,
       "━━━━━━━━━━━━━━━━━━━━",
     ];
     for (let i = 0; i < Math.min(25, active.length); i++) {
       const r = active[i];
       const grp = r.groupName ? `[${r.groupName}]` : "[Chưa khớp nhóm trong sổ]";
-      const remLabel =
-        r.status === "maxed_out"
-          ? `đã nhắc đủ ${r.reminderCount}/${cfg.maxReminders}`
-          : `nhắc ${r.reminderCount}/${cfg.maxReminders}`;
+      const remLabel = `đã nhắc ${r.reminderCount} lần`;
       lines.push(
         `${i + 1}. ${r.bigoId}${r.portalNickname ? ` (${r.portalNickname})` : ""} — $${formatUsdAmount(r.usdAmount)} • ${r.orderTime || "?"} • ${grp} (${remLabel})`
       );

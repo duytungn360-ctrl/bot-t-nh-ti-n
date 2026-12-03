@@ -27,6 +27,7 @@ const KEY_BIGO_AUTO_RELOGIN = "bigo_auto_relogin";
 const KEY_BIGO_DEFAULT_BEAN_TIERS = "bigo_default_bean_rate_tiers";
 const KEY_BIGO_UNCONFIRMED_REMINDER_CFG = "bigo_unconfirmed_reminder_config";
 const KEY_BIGO_REM_INSTANT_FIRST_MIGRATED = "bigo_rem_instant_first_v1";
+const KEY_BIGO_REM_2H_DAILY_MIGRATED = "bigo_rem_2h_3perday_v1";
 const KEY_VIETQR_DEFAULT_NOTE = "vietqr_default_note";
 
 export const DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG: BigoUnconfirmedReminderConfig = {
@@ -35,7 +36,7 @@ export const DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG: BigoUnconfirmedReminderCo
   autoConfirmUnpaidOrder: true,
   autoFollowUpSince: "2026-12-02 20:36:00",
   firstDelayMinutes: 0,
-  repeatIntervalMinutes: 360,
+  repeatIntervalMinutes: 120,
   maxReminders: 3,
   quietStartHour: 9,
   quietEndHour: 22,
@@ -313,17 +314,26 @@ export class ConfigService {
     if (!raw) return { ...DEFAULT_BIGO_UNCONFIRMED_REMINDER_CONFIG };
     try {
       const p = JSON.parse(raw) as Partial<BigoUnconfirmedReminderConfig>;
-      // One-time upgrade migration: if legacy untouched default (120 min) was persisted,
-      // auto-upgrade it to 0 (instant 24/7 first notification) so existing VPS installs notify immediately!
-      if (
-        p.firstDelayMinutes === 120 &&
-        this.db.getSetting(KEY_BIGO_REM_INSTANT_FIRST_MIGRATED) !== "1"
-      ) {
-        p.firstDelayMinutes = 0;
+      // One-time upgrade migrations for existing VPS installs:
+      //  - legacy untouched firstDelayMinutes (120) -> 0 (instant 24/7 first notice)
+      //  - legacy untouched repeatIntervalMinutes (360) -> 120 (every 2h, max 3x/day)
+      let mutated = false;
+      if (this.db.getSetting(KEY_BIGO_REM_INSTANT_FIRST_MIGRATED) !== "1") {
+        if (p.firstDelayMinutes === 120) {
+          p.firstDelayMinutes = 0;
+          mutated = true;
+        }
+        this.db.setSetting(KEY_BIGO_REM_INSTANT_FIRST_MIGRATED, "1");
+      }
+      if (this.db.getSetting(KEY_BIGO_REM_2H_DAILY_MIGRATED) !== "1") {
+        if (p.repeatIntervalMinutes === 360) {
+          p.repeatIntervalMinutes = 120;
+          mutated = true;
+        }
+        this.db.setSetting(KEY_BIGO_REM_2H_DAILY_MIGRATED, "1");
+      }
+      if (mutated) {
         this.db.setSetting(KEY_BIGO_UNCONFIRMED_REMINDER_CFG, JSON.stringify(p));
-        this.db.setSetting(KEY_BIGO_REM_INSTANT_FIRST_MIGRATED, "1");
-      } else if (this.db.getSetting(KEY_BIGO_REM_INSTANT_FIRST_MIGRATED) !== "1") {
-        this.db.setSetting(KEY_BIGO_REM_INSTANT_FIRST_MIGRATED, "1");
       }
       const firstDelay = Number(p.firstDelayMinutes);
       const repeatInterval = Number(p.repeatIntervalMinutes);

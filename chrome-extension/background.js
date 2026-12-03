@@ -859,7 +859,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
     }
     const lastMs = lastBigoUnconfReloadAtMs.get(tabId) || 0;
-    const cooldownMs = forced ? 30_000 : 8 * 60_000;
+    const cooldownMs = forced ? 30_000 : 4 * 60_000;
     if (now - lastMs < cooldownMs) {
       sendResponse({ ok: true, allowed: false });
       return false;
@@ -953,7 +953,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === "CONSUME_BIGO_RELOAD_TOKEN") {
     const id = String(message.orderId || "").trim();
-    const maxReloads = Math.min(3, Math.max(1, Number(message.maxReloads || 1)));
+    const maxReloads = Math.min(4, Math.max(1, Number(message.maxReloads || 1)));
     const used = bigoReloadCounts.get(id) || 0;
     if (!id || used >= maxReloads) {
       sendResponse({ ok: true, allowed: false, used });
@@ -973,7 +973,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     let maxUsed = 0;
     for (const item of items) {
       const id = String(item?.orderId || "").trim();
-      const maxReloads = Math.min(3, Math.max(1, Number(item?.maxReloads || 1)));
+      const maxReloads = Math.min(4, Math.max(1, Number(item?.maxReloads || 1)));
       if (!id) continue;
       const used = bigoReloadCounts.get(id) || 0;
       if (used < maxReloads) {

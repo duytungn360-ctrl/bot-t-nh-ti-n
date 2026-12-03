@@ -5444,11 +5444,11 @@ test("Bigo unconfirmed order auto-reminder: card crop + blank-frame fallback + m
     const processor = new MessageProcessor(ledger, config, parser, tempUploads, bcms, bigo);
     ledger.upsertAdmin({ zaloUserId: "u-tung", displayName: "Nguyễn Duy Tùng", role: "owner" });
 
-    // 1. Default reminder config matches exact requested message & instant 24/7 Lần 1 (0 min delay)
+    // 1. Default reminder config matches exact requested message & 24/7 3x/day every 2h (120m)
     const defCfg = config.getBigoUnconfirmedReminderConfig();
     assert.equal(defCfg.enabled, true);
     assert.equal(defCfg.firstDelayMinutes, 0);
-    assert.equal(defCfg.repeatIntervalMinutes, 360);
+    assert.equal(defCfg.repeatIntervalMinutes, 120);
     assert.equal(defCfg.maxReminders, 3);
     assert.equal(
       defCfg.messageText,
@@ -5616,37 +5616,83 @@ test("Bigo unconfirmed order auto-reminder: card crop + blank-frame fallback + m
     assert.equal(dispatched.queuedGroupsCount, 2);
     assert.equal(dispatched.queuedOrdersCount, 3);
 
-    // Deliver both queued items & verify reminderCount increments to 1
+    // Deliver both queued items (Reminder #1/3 at T0 = 02:30 AM)
     const q1 = bigo.getNextPendingUnconfirmedQueueItem();
     assert.ok(q1);
     assert.equal(q1.messageText, "Đơn này về rồi bấm XÁC NHẬN ĐƠN giúp em nhé. Em cảm ơn ạ! 🙏");
     assert.ok(q1.attachmentPath && fs.existsSync(q1.attachmentPath));
-    bigo.markUnconfirmedQueueItemSent(q1.id);
+    bigo.markUnconfirmedQueueItemSent(q1.id, tNightFirst);
 
     const q2 = bigo.getNextPendingUnconfirmedQueueItem();
     assert.ok(q2);
-    bigo.markUnconfirmedQueueItemSent(q2.id);
+    bigo.markUnconfirmedQueueItemSent(q2.id, tNightFirst);
     assert.equal(bigo.getNextPendingUnconfirmedQueueItem(), null);
 
-    // 1 hour after Reminder #1 -> still inside 6h repeat interval -> dueKeys empty!
-    const tTooSoon = new Date(Date.now() + 60 * 60_000);
+    // T0 + 1h (03:30 AM) -> inside 2h repeat interval -> dueKeys empty!
+    const tPlus1h = new Date(tNightFirst.getTime() + 60 * 60_000);
     const syncTooSoon = bigo.syncUnconfirmedSnapshot({
       unconfirmed: portalCards,
       fullScan: true,
-      now: tTooSoon,
+      now: tPlus1h,
     });
     assert.deepEqual(syncTooSoon.dueKeys, []);
 
-    // Repeat Reminder #2 at 02:30 AM (even > 7 hours after Lần 1!) -> respects quiet hours -> dueKeys empty!
-    const tNightRepeat = new Date(Date.now() + 24 * 60 * 60_000);
-    tNightRepeat.setHours(2, 30, 0, 0);
-    const syncNightRepeat = bigo.syncUnconfirmedSnapshot({
+    // T0 + 2h05m (04:35 AM) -> Reminder #2/3 fires 24/7 (NO quiet hours!)
+    const tPlus2h = new Date(tNightFirst.getTime() + 125 * 60_000);
+    const syncRep2 = bigo.syncUnconfirmedSnapshot({
       unconfirmed: portalCards,
       fullScan: true,
-      now: tNightRepeat,
+      now: tPlus2h,
     });
-    assert.equal(syncNightRepeat.withinQuietHours, false);
-    assert.deepEqual(syncNightRepeat.dueKeys, []);
+    assert.equal(syncRep2.dueKeys.length, 3);
+    await bigo.dispatchCapturedUnconfirmedReminders({
+      uploadsDir: tempUploads,
+      captures: syncRep2.dueKeys.map((k) => ({ portalOrderKey: k })),
+    });
+    while (true) {
+      const nxt = bigo.getNextPendingUnconfirmedQueueItem();
+      if (!nxt) break;
+      bigo.markUnconfirmedQueueItemSent(nxt.id, tPlus2h);
+    }
+
+    // T0 + 4h10m (06:40 AM) -> Reminder #3/3 fires!
+    const tPlus4h = new Date(tNightFirst.getTime() + 250 * 60_000);
+    const syncRep3 = bigo.syncUnconfirmedSnapshot({
+      unconfirmed: portalCards,
+      fullScan: true,
+      now: tPlus4h,
+    });
+    assert.equal(syncRep3.dueKeys.length, 3);
+    await bigo.dispatchCapturedUnconfirmedReminders({
+      uploadsDir: tempUploads,
+      captures: syncRep3.dueKeys.map((k) => ({ portalOrderKey: k })),
+    });
+    while (true) {
+      const nxt = bigo.getNextPendingUnconfirmedQueueItem();
+      if (!nxt) break;
+      bigo.markUnconfirmedQueueItemSent(nxt.id, tPlus4h);
+    }
+
+    // T0 + 7h & T0 + 18h -> ALREADY SENT 3x TODAY -> strictly blocked for rest of 24h cycle!
+    const tPlus7h = new Date(tNightFirst.getTime() + 7 * 60 * 60_000);
+    assert.deepEqual(
+      bigo.syncUnconfirmedSnapshot({ unconfirmed: portalCards, fullScan: true, now: tPlus7h }).dueKeys,
+      []
+    );
+    const tPlus18h = new Date(tNightFirst.getTime() + 18 * 60 * 60_000);
+    assert.deepEqual(
+      bigo.syncUnconfirmedSnapshot({ unconfirmed: portalCards, fullScan: true, now: tPlus18h }).dueKeys,
+      []
+    );
+
+    // T0 + 24h05m (Day 2!) -> new 24h day cycle starts -> Reminder #1/3 of Day 2 is DUE again!
+    const tDay2 = new Date(tNightFirst.getTime() + (24 * 60 + 5) * 60_000);
+    const syncDay2 = bigo.syncUnconfirmedSnapshot({
+      unconfirmed: portalCards,
+      fullScan: true,
+      now: tDay2,
+    });
+    assert.equal(syncDay2.dueKeys.length, 3);
 
     // Synergy: Idol sends 2nd confirmation bill in 🫘 group -> IMMEDIATELY stops reminders for 983842816!
     const confirmBill = await processor.handleImageMessage({
@@ -6238,16 +6284,141 @@ test("Bigo official-review auto-follow-up config, Owner toggle, and audit loggin
     });
     assert.equal(multiSync.dueKeys.some((k) => k.includes("shared_idol_2g")), false);
 
-    // One-time legacy 120 -> 0 migration check
+    // One-time legacy 120 -> 0 & 360 -> 120 migration checks
     db.setSetting("bigo_rem_instant_first_v1", "");
+    db.setSetting("bigo_rem_2h_3perday_v1", "");
     db.setSetting(
       "bigo_unconfirmed_reminder_config",
-      JSON.stringify({ enabled: true, firstDelayMinutes: 120 })
+      JSON.stringify({ enabled: true, firstDelayMinutes: 120, repeatIntervalMinutes: 360 })
     );
-    assert.equal(config.getBigoUnconfirmedReminderConfig().firstDelayMinutes, 0);
-    // Explicit custom delay after migration stays intact!
-    config.updateBigoUnconfirmedReminderConfig({ firstDelayMinutes: 30 });
+    const migratedCfg = config.getBigoUnconfirmedReminderConfig();
+    assert.equal(migratedCfg.firstDelayMinutes, 0);
+    assert.equal(migratedCfg.repeatIntervalMinutes, 120);
+    // Explicit custom settings after migration stay intact!
+    config.updateBigoUnconfirmedReminderConfig({ firstDelayMinutes: 30, repeatIntervalMinutes: 180 });
     assert.equal(config.getBigoUnconfirmedReminderConfig().firstDelayMinutes, 30);
+    assert.equal(config.getBigoUnconfirmedReminderConfig().repeatIntervalMinutes, 180);
+
+    // Continuous / rapid-fire withdrawal stale-DOM guard:
+    // Idol withdraws $50 TWICE back-to-back (09:00:10 & 09:01:20).
+    // When Bill #2 arrives while bigo.tv still shows stale DOM (loaded BEFORE Bill #2!) with only Card #1,
+    // backend MUST return needsReload=true (keeping status='verifying') instead of falsely marking duplicate!
+    const rapidGroup = ledger.upsertGroup({
+      zaloGroupId: "z-rapid-withdraw",
+      name: "🫘 Rapid Idol",
+      isActive: true,
+    });
+    const rapid1 = bigo.createOrderFromBill({
+      group: rapidGroup,
+      senderZaloId: "u-rapid",
+      senderName: "Rapid",
+      parsedAI: {
+        documentType: "bigo_bean_withdraw",
+        isTransferBill: false,
+        transferStatus: "unknown",
+        amount: null,
+        currency: "USD",
+        bankName: null,
+        senderName: null,
+        senderAccount: null,
+        receiverName: null,
+        receiverAccount: null,
+        receiverBank: null,
+        transactionCode: null,
+        transferTime: "2026-12-03 09:00:10",
+        memo: null,
+        bigoId: "RAPID_IDOL",
+        beansAmount: 10500,
+        usdAmount: 50,
+        bigoResellerName: "HỒ LY",
+        bigoOrderStatus: "under_review",
+        confidence: 0.99,
+        reasoning: "1st rapid withdrawal",
+      },
+      imagePath: null,
+      imageHash: "hash-rapid-1",
+    });
+    const ver1 = bigo.submitVerificationResult(rapid1.id, {
+      verified: true,
+      bigoId: "RAPID_IDOL",
+      beansAmount: 10500,
+      usdAmount: 50,
+      orderTime: "2026-12-03 09:00:10",
+      portalStatus: "Chưa thanh toán",
+    });
+    assert.equal(ver1.order.status, "approved");
+
+    const rapid2 = bigo.createOrderFromBill({
+      group: rapidGroup,
+      senderZaloId: "u-rapid",
+      senderName: "Rapid",
+      parsedAI: {
+        documentType: "bigo_bean_withdraw",
+        isTransferBill: false,
+        transferStatus: "unknown",
+        amount: null,
+        currency: "USD",
+        bankName: null,
+        senderName: null,
+        senderAccount: null,
+        receiverName: null,
+        receiverAccount: null,
+        receiverBank: null,
+        transactionCode: null,
+        transferTime: "2026-12-03 09:01:20",
+        memo: null,
+        bigoId: "RAPID_IDOL",
+        beansAmount: 10500,
+        usdAmount: 50,
+        bigoResellerName: "HỒ LY",
+        bigoOrderStatus: "under_review",
+        confidence: 0.99,
+        reasoning: "2nd rapid withdrawal",
+      },
+      imagePath: null,
+      imageHash: "hash-rapid-2",
+    });
+    const stalePageLoadedAtMs = Date.parse(rapid2.createdAt) - 30_000;
+    const staleCheck = bigo.submitVerificationResult(rapid2.id, {
+      verified: true,
+      bigoId: "RAPID_IDOL",
+      beansAmount: 10500,
+      usdAmount: 50,
+      orderTime: "2026-12-03 09:00:10", // stale DOM only had Card #1!
+      portalStatus: "Chưa thanh toán",
+      pageLoadedAtMs: stalePageLoadedAtMs,
+    });
+    assert.equal(staleCheck.needsReload, true);
+    assert.equal(staleCheck.order.status, "verifying"); // NOT falsely marked duplicate!
+
+    // After fresh reload (pageLoadedAtMs > rapid2.createdAt), Bigo renders BOTH Card #1 & Card #2 -> credits Card #2!
+    const freshVer2 = bigo.submitVerificationResult(rapid2.id, {
+      verified: true,
+      bigoId: "RAPID_IDOL",
+      beansAmount: 10500,
+      usdAmount: 50,
+      orderTime: "2026-12-03 09:01:20",
+      portalStatus: "Chưa thanh toán",
+      matchedCards: [
+        {
+          bigoId: "RAPID_IDOL",
+          beansAmount: 10500,
+          usdAmount: 50,
+          orderTime: "2026-12-03 09:01:20",
+          portalStatus: "Chưa thanh toán",
+        },
+        {
+          bigoId: "RAPID_IDOL",
+          beansAmount: 10500,
+          usdAmount: 50,
+          orderTime: "2026-12-03 09:00:10",
+          portalStatus: "Chưa thanh toán",
+        },
+      ],
+      pageLoadedAtMs: Date.parse(rapid2.createdAt) + 5_000,
+    });
+    assert.equal(freshVer2.order.status, "approved");
+    assert.ok(freshVer2.entry && freshVer2.entry.vndDelta > 0);
   } finally {
     db.close();
     fs.rmSync(tempUploads, { recursive: true, force: true });

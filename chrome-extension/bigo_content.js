@@ -9,7 +9,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.23";
+  const SCRIPT_VERSION = "2.8.24";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -92,18 +92,17 @@
   let officialReviewAbort = false;
   let detailRouteIdleSinceMs = 0;
   let portalFiltersDirty = false;
-  const UNCONFIRMED_SWEEP_INTERVAL_MS = 10 * 60_000;
+  const UNCONFIRMED_SWEEP_INTERVAL_MS = 5 * 60_000;
   const IDLE_AFTER_BILL_MS = 60_000;
-  const STALE_BEFORE_UNCONF_SWEEP_MS = 3 * 60_000;
+  const STALE_BEFORE_UNCONF_SWEEP_MS = 2 * 60_000;
   const IDLE_BEFORE_FOLLOWUP_MS = 8_000;
-  const IDLE_BEFORE_FOLLOWUP_RELOAD_MS = 45_000;
-  const STALE_BEFORE_FOLLOWUP_RELOAD_MS = 2.5 * 60_000;
   const FOLLOWUP_COOLDOWN_MS = 60 * 60_000;
   const UNPAID_CONFIRM_MAX_AGE_MS = 45 * 24 * 60 * 60_000;
   const DEFAULT_AUTO_FOLLOWUP_SINCE = "2026-12-02 20:36:00";
   let serverAutoFollowUpSinceStr = DEFAULT_AUTO_FOLLOWUP_SINCE;
   let serverClaimedFollowUpKeys = new Set(); // permanently claimed keys from SQLite (survives F5 & VPS reboots!)
   const locallyAttemptedFollowUpKeys = new Map(); // portalOrderKey -> attemptedAtMs
+  const verifiedPortalKeysOnThisPage = new Set(); // guards rapid consecutive same-amount withdrawals on stale DOM!
   const orderQueue = [];
   const handledOrderIds = new Map(); // orderId -> addedAtMs (auto-recovers if stuck >3m!)
 
@@ -1157,14 +1156,14 @@
   function getOrderReloadPolicy(order) {
     const orderCreatedMs = order.createdAt ? new Date(order.createdAt).getTime() : 0;
     const billTimeMs = parsePortalDateMs(order.orderTime);
-    // Brand-new orders (< 15 min old or missing timestamp) get up to 3 progressive reload checks
-    // (0.4s -> 2.5s -> 5.0s) so peak-hour Bigo indexing lag NEVER causes a false "not found"!
-    // Older historical orders (>= 15 min old) only need at most 1 clean reload if not found on first scroll.
+    // Brand-new orders (< 15 min old or missing timestamp) get up to 4 progressive reload checks
+    // (0.4s -> 2.0s -> 4.0s -> 6.0s = ~12.4s coverage) so peak-hour Bigo indexing lag NEVER causes a false "not found"!
+    // Older historical orders (>= 15 min old) get up to 2 clean reloads if not found on first scroll.
     const isFreshOrder =
       billTimeMs === null || Math.abs(Date.now() - billTimeMs) < 15 * 60_000;
     return {
       isFreshOrder,
-      maxReloads: isFreshOrder ? 3 : 1,
+      maxReloads: isFreshOrder ? 4 : 2,
       orderCreatedMs,
     };
   }
@@ -1280,9 +1279,40 @@
 
     const submitMatchedHit = async (scanRes) => {
       const hit = scanRes.hit;
-      const matchedCards = (
-        Array.isArray(scanRes.matches) && scanRes.matches.length > 0 ? scanRes.matches : [hit]
-      )
+      const rawMatches =
+        Array.isArray(scanRes.matches) && scanRes.matches.length > 0 ? scanRes.matches : [hit];
+
+      // CONTINUOUS / RAPID-FIRE WITHDRAWAL GUARD (Layer 1 — Client Stale-DOM Detection):
+      // If an idol withdraws the SAME amount twice in a row (e.g. $50 at 09:00 and $50 at 09:02),
+      // the stale DOM from 09:00 only renders Card #1. Reload ONCE first before submitting!
+      const orderCreatedMs = order.createdAt ? new Date(order.createdAt).getTime() : 0;
+      const isStaleDomForOrder =
+        Number.isFinite(orderCreatedMs) && orderCreatedMs > 0 && pageLoadedAtMs < orderCreatedMs + 1500;
+      if (isStaleDomForOrder) {
+        const targetTimeClean = String(order.orderTime || "").trim();
+        const targetMinutePrefix = targetTimeClean.length >= 16 ? targetTimeClean.slice(0, 16) : "";
+        const anyTimeMatch = targetMinutePrefix
+          ? rawMatches.some(
+              (c) =>
+                c.orderTime === targetTimeClean ||
+                (c.orderTime && c.orderTime.startsWith(targetMinutePrefix))
+            )
+          : false;
+        const allAlreadyVerifiedOnThisPage = rawMatches.every((c) =>
+          verifiedPortalKeysOnThisPage.has(c.portalOrderKey)
+        );
+        if ((targetMinutePrefix && !anyTimeMatch) || allAlreadyVerifiedOnThisPage) {
+          return {
+            action: "defer_reload",
+            order,
+            maxReloads: 4,
+            emptyList: false,
+            scan: scanRes,
+          };
+        }
+      }
+
+      const matchedCards = rawMatches
         .slice(0, 20)
         .map((c) => ({
           bigoId: c.bigoId,
@@ -1305,10 +1335,25 @@
         portalStatus: hit.portalStatus,
         portalNickname: hit.nickname,
         matchedCards,
+        pageLoadedAtMs,
       });
 
       if (res.ok) {
+        // CONTINUOUS WITHDRAWAL GUARD (Layer 2 — Server Authoritative Stale-DOM Check):
+        // Backend saw every matched card on this stale DOM is already paid for an older bill -> reload fresh!
+        if (res.data?.needsReload) {
+          return {
+            action: "defer_reload",
+            order,
+            maxReloads: 4,
+            emptyList: false,
+            scan: scanRes,
+          };
+        }
         const resultStatus = res.data?.order?.status;
+        if (resultStatus === "approved" && hit.portalOrderKey) {
+          verifiedPortalKeysOnThisPage.add(hit.portalOrderKey);
+        }
         if (resultStatus === "duplicate") {
           setStatus(
             `ℹ️ Bill xác nhận trùng đơn đã tính tiền (${hit.bigoId} • $${hit.usdAmount}) — đã cảm ơn trên Zalo (0đ)!`,
@@ -1374,9 +1419,9 @@
       return await submitMatchedHit(scan);
     }
 
-    // Fallback: if order had NO orderTime (cropped confirmation bill sent on Dec 1-7!) and wasn't found
+    // Fallback: if order had NO orderTime (cropped confirmation bill sent on Dec 1-15!) and wasn't found
     // in current month, also check the previous month automatically before giving up!
-    if (!orderYm && new Date().getDate() <= 7) {
+    if (!orderYm && new Date().getDate() <= 15) {
       const prevM = getPreviousCalendarMonth();
       setStatus(
         `📅 Không thấy #${order.shortCode} ở tháng hiện tại — đang kiểm tra thêm tháng ${pad2(prevM.month)}/${prevM.year}...`,
@@ -1502,13 +1547,14 @@
           // Perform ONE shared reload for all still-eligible deferred orders!
           if (batchRes?.ok && batchRes.allowed && eligibleIds.size > 0) {
             const maxUsed = Number(batchRes.maxUsed || 1);
-            const settleDelayMs = maxUsed <= 1 ? 400 : maxUsed === 2 ? 2500 : 5000;
+            const settleDelayMs =
+              maxUsed <= 1 ? 400 : maxUsed === 2 ? 2000 : maxUsed === 3 ? 4000 : 6000;
             const summaryLabel =
               eligibleIds.size === 1
                 ? `${deferredReloads.find((d) => eligibleIds.has(d.order.id))?.order?.bigoId || ""}`
                 : `${eligibleIds.size} đơn rút đậu`;
             setStatus(
-              `🔄 Đang tải mới web Bigo để đối chiếu ${summaryLabel} (lần ${maxUsed}/3, đợi ${(settleDelayMs / 1000).toFixed(1)}s)...`,
+              `🔄 Đang tải mới web Bigo để đối chiếu ${summaryLabel} (lần ${maxUsed}/4, đợi ${(settleDelayMs / 1000).toFixed(1)}s)...`,
               "warn"
             );
             await sleep(settleDelayMs);
@@ -3102,7 +3148,8 @@
       }
       const autoFollowUpEnabled = hint?.autoFollowUpOfficialReview !== false;
       const autoConfirmUnpaidEnabled = hint?.autoConfirmUnpaidOrder !== false;
-      const includePrevMonth = Boolean(hint?.hasPrevMonthPending || new Date().getDate() <= 15);
+      // Always include previous month in every 5-minute native-filtered sweep (fast ~5s via Bigo server filters!)
+      const includePrevMonth = true;
 
       // Watchdog: NEVER leave the bigo.tv tab stranded on a detail page (#/withdrawOrderListDetail/...)!
       //  - If already confirmed ("Đã nhận đơn đặt"), return IMMEDIATELY to #/withdrawOrderList to welcome new bills.
@@ -3158,8 +3205,9 @@
         }
       }
 
-      // Priority 3: Periodic 10-min (or forced manual) deep sweep across current + previous month
-      // (catches 3–5+ days old "Chưa thanh toán" & "Hóa đơn chưa được xác nhận" orders, yields <50ms to withdrawal bills!)
+      // Priority 3: Periodic 5-min F5 + full-system sweep across current + previous month
+      // (confirms "Chưa thanh toán" / "Không nhận đơn đặt", notifies "Hóa đơn chưa được xác nhận" 3x/day every 2h;
+      //  strictly yields <50ms to any incoming/continuous withdrawal bills!)
       const forceNow = Boolean(hint?.hasForceRequests || hint?.manualScanRequested);
       const periodicDue = Boolean(
         (hint?.reminderEnabled || autoConfirmUnpaidEnabled || autoFollowUpEnabled) &&
@@ -3175,22 +3223,6 @@
           autoConfirmUnpaidEnabled,
         });
         return;
-      }
-
-      // Gentle idle refresh (~2.5 min) so brand-new "Chưa thanh toán" / "Chờ đánh giá chính thức" orders
-      // are discovered & processed automatically even when no Zalo withdrawal bills triggered a reload!
-      if (
-        (autoFollowUpEnabled || autoConfirmUnpaidEnabled) &&
-        isOnWithdrawOrderListRoute() &&
-        !location.hash.toLowerCase().includes("#/login") &&
-        Date.now() - lastVerifyActivityMs >= IDLE_BEFORE_FOLLOWUP_RELOAD_MS &&
-        Date.now() - pageLoadedAtMs >= STALE_BEFORE_FOLLOWUP_RELOAD_MS
-      ) {
-        const tok = await sendBg({ type: "MARK_BIGO_FOLLOWUP_RELOAD" });
-        if (tok?.ok && tok.allowed && !verifyInFlight && orderQueue.length === 0) {
-          window.location.reload();
-          return;
-        }
       }
     }
   }

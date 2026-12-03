@@ -102,7 +102,7 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
   const [remAutoConfirmUnpaid, setRemAutoConfirmUnpaid] = useState(true);
   const [remAutoFollowUpSince, setRemAutoFollowUpSince] = useState("2026-12-02 20:36:00");
   const [remFirstDelay, setRemFirstDelay] = useState("0");
-  const [remRepeatInterval, setRemRepeatInterval] = useState("360");
+  const [remRepeatInterval, setRemRepeatInterval] = useState("120");
   const [remMaxCount, setRemMaxCount] = useState("3");
   const [remMessageText, setRemMessageText] = useState(
     "Đơn này về rồi bấm XÁC NHẬN ĐƠN giúp em nhé. Em cảm ơn ạ! 🙏"
@@ -935,7 +935,7 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
                 Tự động cắt ảnh &amp; nhắc đơn &ldquo;Hóa đơn chưa được xác nhận&rdquo;
               </h4>
               <p className="text-xs text-slate-500">
-                Lần 1 gửi <strong>ngay lập tức 24/7</strong> (không né giờ); lần 2–3 nhắc lại trong khung 09:00–22:30, giãn cách 25–45s/nhóm. Luồng quét ưu tiên thấp, nhường tức thì nếu có bill rút đậu mới.
+                Mỗi <strong>5 phút</strong> F5 &amp; quét cả tháng hiện tại + tháng trước khi rảnh bill rút đậu (nhường tức thì &lt;50ms nếu có bill rút mới). Báo <strong>24/7</strong>, tối đa <strong>3 lần/ngày</strong>, cách nhau <strong>2 tiếng/lần</strong> kể từ thông báo đầu tiên.
               </p>
             </div>
           </div>
@@ -1076,7 +1076,7 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
               />
             </div>
             <div>
-              <label className="text-[11px] font-semibold text-slate-600">Lặp lại (phút)</label>
+              <label className="text-[11px] font-semibold text-slate-600">Lặp lại (phút, 120=2h)</label>
               <input
                 type="number"
                 min={30}
@@ -1090,7 +1090,7 @@ export function BigoTab({ selectedGroup, onRefreshAll, onNotify }: BigoTabProps)
               />
             </div>
             <div>
-              <label className="text-[11px] font-semibold text-slate-600">Tối đa (lần)</label>
+              <label className="text-[11px] font-semibold text-slate-600">Tối đa (lần/ngày)</label>
               <input
                 type="number"
                 min={1}

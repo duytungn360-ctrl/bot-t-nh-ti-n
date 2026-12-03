@@ -307,6 +307,8 @@ export class AppDatabase {
         last_seen_at TEXT NOT NULL,
         reminder_count INTEGER NOT NULL DEFAULT 0,
         last_reminded_at TEXT,
+        daily_window_start TEXT,
+        daily_reminder_count INTEGER NOT NULL DEFAULT 0,
         force_remind_requested_at TEXT,
         last_image_path TEXT,
         completed_at TEXT,
@@ -619,6 +621,28 @@ export class AppDatabase {
         }
       }
       this.setSetting("migration_auto_enable_tik_groups_v1", "1");
+    }
+
+    // Safe forward migration for rolling 24h daily reminder quota (max 3x/day every 2h)
+    const unconfCols = this.db
+      .prepare("PRAGMA table_info(bigo_unconfirmed_reminders)")
+      .all() as Array<{ name: string }>;
+    if (!unconfCols.some((c) => c.name === "daily_window_start")) {
+      this.db.exec("ALTER TABLE bigo_unconfirmed_reminders ADD COLUMN daily_window_start TEXT;");
+    }
+    if (!unconfCols.some((c) => c.name === "daily_reminder_count")) {
+      this.db.exec(
+        "ALTER TABLE bigo_unconfirmed_reminders ADD COLUMN daily_reminder_count INTEGER NOT NULL DEFAULT 0;"
+      );
+      this.db.exec(
+        `UPDATE bigo_unconfirmed_reminders
+         SET daily_window_start = COALESCE(last_reminded_at, updated_at),
+             daily_reminder_count = CASE WHEN reminder_count > 3 THEN 3 ELSE reminder_count END
+         WHERE reminder_count > 0 AND daily_window_start IS NULL;`
+      );
+      this.db.exec(
+        "UPDATE bigo_unconfirmed_reminders SET status = 'tracking' WHERE status = 'maxed_out';"
+      );
     }
   }
 
