@@ -517,8 +517,48 @@
 
   function isPortalOnMonth(year, month) {
     const range = readPortalDateRange();
-    const prefix = `${year}.${pad2(month)}.`;
-    return range.startText.startsWith(prefix) && range.endText.startsWith(prefix);
+    const target = getCalendarMonthRange(year, month);
+    return range.startText === target.startText && range.endText === target.endText;
+  }
+
+  let lastMonthRestoreReloadMs = 0;
+
+  /**
+   * Guaranteed restore back to the FULL current calendar month (e.g. `2026.12.01 ~ 2026.12.31`).
+   * Tries smooth wheel switch first; if Bigo ever gets stuck on a previous/partial month,
+   * falls back cleanly to reloading `#/withdrawOrderList` (which 100% resets to full current month!).
+   */
+  async function restorePortalToCurrentMonth(shouldAbort = () => false, { allowReloadFallback = true } = {}) {
+    const curMonth = getCurrentCalendarMonth();
+    if (isPortalOnMonth(curMonth.year, curMonth.month)) return true;
+    if (shouldAbort()) return false;
+
+    const ok = await switchPortalToMonth(curMonth.year, curMonth.month, shouldAbort);
+    if (ok && isPortalOnMonth(curMonth.year, curMonth.month)) {
+      return true;
+    }
+    if (shouldAbort()) return false;
+
+    // Second smooth retry after closing any lingering picker/filter overlay
+    await closeDatePickerIfOpen().catch(() => undefined);
+    await closePortalFilterMenuIfOpen().catch(() => undefined);
+    const okRetry = await switchPortalToMonth(curMonth.year, curMonth.month, shouldAbort);
+    if (okRetry && isPortalOnMonth(curMonth.year, curMonth.month)) {
+      return true;
+    }
+
+    // Ironclad fallback: clean F5 resets Bigo directly to full current month (30s anti-loop guard)
+    if (allowReloadFallback && !shouldAbort() && Date.now() - lastMonthRestoreReloadMs > 30_000) {
+      lastMonthRestoreReloadMs = Date.now();
+      setStatus(
+        `🔄 Đang tải lại Bigo để đưa lịch về đúng tháng ${pad2(curMonth.month)}/${curMonth.year}...`,
+        "warn"
+      );
+      await sleep(250);
+      window.location.reload();
+      return false;
+    }
+    return false;
   }
 
   function getDatePickerSpans() {
@@ -1568,7 +1608,7 @@
     );
 
     if (!isPrevMonthOrder && !isPortalOnMonth(curMonth.year, curMonth.month)) {
-      await switchPortalToMonth(curMonth.year, curMonth.month);
+      await restorePortalToCurrentMonth(() => false, { allowReloadFallback: false });
     }
 
     const submitMatchedHit = async (scanRes) => {
@@ -1689,7 +1729,7 @@
         }
       } finally {
         if (!isPortalOnMonth(curMonth.year, curMonth.month)) {
-          await switchPortalToMonth(curMonth.year, curMonth.month);
+          await restorePortalToCurrentMonth(() => false, { allowReloadFallback: true });
         }
       }
       if (prevScan) {
@@ -1731,7 +1771,7 @@
         }
       } finally {
         if (!isPortalOnMonth(curMonth.year, curMonth.month)) {
-          await switchPortalToMonth(curMonth.year, curMonth.month);
+          await restorePortalToCurrentMonth(() => false, { allowReloadFallback: true });
         }
       }
     }
@@ -3351,7 +3391,9 @@
           await resetPortalFiltersToAll(() => false).catch(() => undefined);
         }
         if (!isPortalOnMonth(curMonth.year, curMonth.month)) {
-          await switchPortalToMonth(curMonth.year, curMonth.month, () => false).catch(() => undefined);
+          await restorePortalToCurrentMonth(() => false, { allowReloadFallback: true }).catch(
+            () => undefined
+          );
         }
       }
       if (tempPrevTabId !== null) {
@@ -3458,6 +3500,24 @@
         }
       } else {
         detailRouteIdleSinceMs = 0;
+      }
+
+      // Watchdog 2: NEVER allow bigo.tv to stay stuck on a previous/partial month (e.g. November or 12.01~12.01)!
+      // Whenever idle on #/withdrawOrderList, auto-snap straight back to the full current month!
+      if (isOnWithdrawOrderListRoute() && !location.hash.toLowerCase().includes("#/login")) {
+        const curMonthNow = getCurrentCalendarMonth();
+        const curRange = readPortalDateRange();
+        if (curRange.startText && curRange.endText && !isPortalOnMonth(curMonthNow.year, curMonthNow.month)) {
+          await closePortalFilterMenuIfOpen().catch(() => undefined);
+          if (portalFiltersDirty) {
+            await resetPortalFiltersToAll(() => orderQueue.length > 0 || verifyInFlight).catch(() => undefined);
+          }
+          await restorePortalToCurrentMonth(
+            () => orderQueue.length > 0 || verifyInFlight,
+            { allowReloadFallback: true }
+          ).catch(() => undefined);
+          return;
+        }
       }
 
       const postReload = await sendBg({ type: "CONSUME_BIGO_UNCONF_RELOAD" });
