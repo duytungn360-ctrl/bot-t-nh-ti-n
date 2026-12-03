@@ -2462,9 +2462,11 @@ export class MessageProcessor {
     }
 
     // 4. Determine bill direction strictly by sender role:
-    //    - ADM Chủ chốt (Nguyễn Duy Tùng, Lê Diễm Nhi) sends bill -> outgoing (-amount: e.g. debt -10M + ADM sends 20M = -30M)
+    //    - ADM Chủ chốt (Nguyễn Duy Tùng, Lê Diễm Nhi) OR manual bill sent from Bot account (Hồ Ly) -> outgoing (-amount)
     //    - Anyone OUTSIDE ADM (CTV / customer — even if CTV created the Zalo group!) sends bill -> incoming (+amount: paying debt!)
-    const senderIsOwner = this.ledger.isOwner(ctx.senderZaloId);
+    const senderIsOwner =
+      this.ledger.isOwner(ctx.senderZaloId) ||
+      Boolean(ctx.botOwnZaloId && ctx.senderZaloId === ctx.botOwnZaloId);
 
     const requireBankMatch = this.config.getRequireBankAccountMatch();
     const receiverMatch = matchOwnerBankAccount(parsedAI, ownerBanks);
@@ -2482,11 +2484,25 @@ export class MessageProcessor {
 
     const amount = parsedAI.amount ?? 0;
     const isOutgoing = direction === "outgoing";
-    const canAutoApprove =
-      parsedAI.transferStatus === "success" &&
-      amount > 0 &&
-      parsedAI.confidence >= ctx.group.autoApproveThreshold &&
-      (isOutgoing || !requireBankMatch || receiverMatch.matched);
+    const hasReceiptEvidence = Boolean(
+      parsedAI.bankName ||
+        parsedAI.transactionCode ||
+        parsedAI.receiverAccount ||
+        parsedAI.receiverName ||
+        parsedAI.transferTime
+    );
+    const ownerConfidenceFloor = Math.min(ctx.group.autoApproveThreshold, 0.78);
+    const outgoingStatusOk =
+      parsedAI.transferStatus === "success" ||
+      (parsedAI.transferStatus === "unknown" &&
+        hasReceiptEvidence &&
+        parsedAI.confidence >= 0.75);
+    const canAutoApprove = isOutgoing
+      ? outgoingStatusOk && amount > 0 && parsedAI.confidence >= ownerConfidenceFloor
+      : parsedAI.transferStatus === "success" &&
+        amount > 0 &&
+        parsedAI.confidence >= ctx.group.autoApproveThreshold &&
+        (!requireBankMatch || receiverMatch.matched);
 
     const { bill, entry } = this.ledger.createTransferBill({
       groupId: ctx.group.id,
@@ -2568,7 +2584,17 @@ export class MessageProcessor {
       };
     }
 
-    // Pending review: kept silently in Dashboard only — NEVER spam "⏳ BILL CHỜ DUYỆT" into Zalo groups!
+    // Never silently swallow an Owner ADM outgoing bill! Prompt cleanly with 1-line approval code.
+    if (isOutgoing) {
+      const amtLabel = amount > 0 ? ` — ${formatVnd(amount)}` : "";
+      return {
+        replyText: `⚠️ Bill ADM gửi hơi mờ hoặc chưa rõ trạng thái thành công (#${bill.shortCode}${amtLabel}). Anh gõ "duyet ${bill.shortCode}" để trừ sổ nhé!`,
+        bill,
+        parsedAI,
+      };
+    }
+
+    // Pending review for non-ADM bills: kept silently in Dashboard only — NEVER spam "⏳ BILL CHỜ DUYỆT" into Zalo groups!
     return {
       replyText: null,
       bill,

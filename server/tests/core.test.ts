@@ -5,7 +5,9 @@ import path from "node:path";
 import test from "node:test";
 import {
   buildMissingPayoutStkReport,
+  detectImageFormatFromBytes,
   extractPhotoUrlFromHistoryMessage,
+  extractPhotoUrlsFromAttachment,
   parseCheckMissingStkCommand,
   parseGlobalDebtReportCommand,
   parseScanHistoryStkCommand,
@@ -6419,6 +6421,333 @@ test("Bigo official-review auto-follow-up config, Owner toggle, and audit loggin
     });
     assert.equal(freshVer2.order.status, "approved");
     assert.ok(freshVer2.entry && freshVer2.entry.vndDelta > 0);
+  } finally {
+    db.close();
+    fs.rmSync(tempUploads, { recursive: true, force: true });
+  }
+});
+
+test("Zero-miss Zalo reliability: HD/file photo extraction, magic-byte validation, durable dedup & retry queue, and ADM outgoing zero-silent-drop", async () => {
+  // 1. Multi-URL extraction priority (href -> hd -> normal -> params -> thumb) + HD/file images + strict non-image filtering
+  const multiUrls = extractPhotoUrlsFromAttachment(
+    {
+      href: "https://f64-zpg-r.zdn.vn/original/bill.jpg",
+      hd: "https://f64-zpg-r.zdn.vn/hd/bill.jpg",
+      normal: "https://f64-zpg-r.zdn.vn/normal/bill.jpg",
+      params: JSON.stringify({
+        oriUrl: "https://f64-zpg-r.zdn.vn/ori/bill.jpg",
+        thumb: "https://f64-zpg-r.zdn.vn/thumb/bill.jpg",
+      }),
+      thumb: "https://f64-zpg-r.zdn.vn/thumb/bill.jpg",
+    },
+    "chat.photo"
+  );
+  assert.deepEqual(multiUrls, [
+    "https://f64-zpg-r.zdn.vn/original/bill.jpg",
+    "https://f64-zpg-r.zdn.vn/hd/bill.jpg",
+    "https://f64-zpg-r.zdn.vn/normal/bill.jpg",
+    "https://f64-zpg-r.zdn.vn/ori/bill.jpg",
+    "https://f64-zpg-r.zdn.vn/thumb/bill.jpg",
+  ]);
+
+  // Zalo Original-File / HD image sent as chat.file (.jpg / .heic) MUST be accepted!
+  const fileImageUrls = extractPhotoUrlsFromAttachment(
+    {
+      title: "IMG_9981_BILL_HD.HEIC",
+      href: "https://f-file.zdn.vn/dl/raw-binary-without-ext?id=123",
+    },
+    "chat.file"
+  );
+  assert.deepEqual(fileImageUrls, ["https://f-file.zdn.vn/dl/raw-binary-without-ext?id=123"]);
+
+  // Non-image files & media types MUST be rejected cleanly!
+  assert.deepEqual(
+    extractPhotoUrlsFromAttachment(
+      { title: "hop-dong.pdf", href: "https://f-file.zdn.vn/dl/hop-dong.pdf" },
+      "chat.file"
+    ),
+    []
+  );
+  assert.deepEqual(
+    extractPhotoUrlsFromAttachment(
+      { title: "clip.mp4", href: "https://f-file.zdn.vn/dl/clip.mp4" },
+      "chat.video.msg"
+    ),
+    []
+  );
+  assert.deepEqual(
+    extractPhotoUrlsFromAttachment(
+      { href: "https://zdn.vn/sticker.png" },
+      "chat.sticker"
+    ),
+    []
+  );
+
+  // 2. Magic-byte image validation accepts JPEG / PNG / WebP / HEIC even when CDN returns application/octet-stream!
+  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+  const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  const fakeWebp = Buffer.from("RIFF\x24\x00\x00\x00WEBPVP8 ", "latin1");
+  const fakeHeic = Buffer.from("\x00\x00\x00\x18ftypheic\x00\x00\x00\x00", "latin1");
+  const fakeHtmlError = Buffer.from("<html><body>403 Forbidden</body></html>", "utf8");
+
+  assert.deepEqual(detectImageFormatFromBytes(fakeJpeg, "application/octet-stream"), {
+    valid: true,
+    ext: ".jpg",
+  });
+  assert.deepEqual(detectImageFormatFromBytes(fakePng, "application/octet-stream"), {
+    valid: true,
+    ext: ".png",
+  });
+  assert.deepEqual(detectImageFormatFromBytes(fakeWebp, ""), {
+    valid: true,
+    ext: ".webp",
+  });
+  assert.deepEqual(detectImageFormatFromBytes(fakeHeic, "application/octet-stream"), {
+    valid: true,
+    ext: ".heic",
+  });
+  assert.equal(detectImageFormatFromBytes(fakeHtmlError, "application/octet-stream").valid, false);
+
+  // 3. SQLite persistent dedup, WebSocket catchup cursor, and durable pending_photo_jobs retry queue
+  const db = new AppDatabase(":memory:");
+  const tempUploads = fs.mkdtempSync(path.join(os.tmpdir(), "zalokc-zeromiss-"));
+  try {
+    const config = new ConfigService(db);
+    const ledger = new LedgerService(db);
+    const parser = new GeminiBillParser(config);
+    const processor = new MessageProcessor(ledger, config, parser, tempUploads);
+
+    // 3a. Persistent zalo_processed_messages dedup
+    assert.equal(ledger.hasZaloMessageBeenProcessed("msg-9001"), false);
+    ledger.markZaloMessageProcessed("msg-9001", "z-grp-1");
+    assert.equal(ledger.hasZaloMessageBeenProcessed("msg-9001"), true);
+    // Marking twice is idempotent (INSERT OR IGNORE)
+    ledger.markZaloMessageProcessed("msg-9001", "z-grp-1");
+    assert.equal(ledger.hasZaloMessageBeenProcessed("msg-9001"), true);
+
+    // 3b. WebSocket group cursor only moves forward monotonically
+    assert.deepEqual(ledger.getZaloLastGroupCursor(), { actionId: null, tsMs: 0 });
+    ledger.saveZaloLastGroupCursor("act-100", 1_700_000_000_000);
+    assert.deepEqual(ledger.getZaloLastGroupCursor(), {
+      actionId: "act-100",
+      tsMs: 1_700_000_000_000,
+    });
+    // Older message MUST NOT rewind cursor
+    ledger.saveZaloLastGroupCursor("act-050", 1_699_000_000_000);
+    assert.deepEqual(ledger.getZaloLastGroupCursor(), {
+      actionId: "act-100",
+      tsMs: 1_700_000_000_000,
+    });
+    ledger.saveZaloLastGroupCursor("act-200", 1_700_000_005_000);
+    assert.deepEqual(ledger.getZaloLastGroupCursor(), {
+      actionId: "act-200",
+      tsMs: 1_700_000_005_000,
+    });
+
+    // 3c. Durable pending_photo_jobs lifecycle
+    const grp = ledger.upsertGroup({
+      zaloGroupId: "z-grp-adm-bill",
+      name: "🫘 Idol Zero Miss",
+      isActive: true,
+      kcRate: 468,
+    });
+    const job1 = ledger.enqueuePendingPhotoJob({
+      groupId: grp.id,
+      zaloGroupId: grp.zaloGroupId,
+      senderZaloId: "u-adm-tung",
+      senderName: "Nguyễn Duy Tùng",
+      msgId: "msg-photo-1",
+      urls: ["https://f64-zpg-r.zdn.vn/bill1.jpg"],
+      lastError: "Gemini 503 overloaded",
+      delaySeconds: 10,
+    });
+    // Re-enqueuing same msgId while pending returns existing job id (no duplicate retry jobs!)
+    const job1Dup = ledger.enqueuePendingPhotoJob({
+      groupId: grp.id,
+      zaloGroupId: grp.zaloGroupId,
+      senderZaloId: "u-adm-tung",
+      senderName: "Nguyễn Duy Tùng",
+      msgId: "msg-photo-1",
+      urls: ["https://f64-zpg-r.zdn.vn/bill1.jpg"],
+      lastError: "Gemini 503 overloaded",
+    });
+    assert.equal(job1Dup, job1);
+
+    // Not due immediately, due once clock advances past delaySeconds
+    assert.equal(ledger.listDuePendingPhotoJobs(10, new Date().toISOString()).length, 0);
+    const futureIso = new Date(Date.now() + 60_000).toISOString();
+    const dueJobs = ledger.listDuePendingPhotoJobs(10, futureIso);
+    assert.equal(dueJobs.length, 1);
+    assert.equal(dueJobs[0].id, job1);
+    assert.deepEqual(dueJobs[0].urls, ["https://f64-zpg-r.zdn.vn/bill1.jpg"]);
+
+    // Update local cached file & retry escalation up to permanentFail after 6 attempts
+    ledger.updatePendingPhotoJobLocalFile(job1, "retry-queue/retry-test.jpg", ".jpg");
+    for (let attemptNum = 2; attemptNum <= 6; attemptNum++) {
+      const r = ledger.markPendingPhotoJobRetry(job1, `Retry error #${attemptNum}`);
+      assert.equal(r.attempts, attemptNum);
+      assert.equal(r.permanentFail, false);
+    }
+    const finalRetry = ledger.markPendingPhotoJobRetry(job1, "Still down");
+    assert.equal(finalRetry.attempts, 7);
+    assert.equal(finalRetry.permanentFail, true);
+    assert.equal(
+      ledger.listDuePendingPhotoJobs(10, new Date(Date.now() + 999_999_999).toISOString()).length,
+      0
+    );
+
+    // Separate job completes cleanly
+    const job2 = ledger.enqueuePendingPhotoJob({
+      groupId: grp.id,
+      zaloGroupId: grp.zaloGroupId,
+      senderZaloId: "u-idol",
+      senderName: "Idol",
+      msgId: "msg-photo-2",
+      urls: ["https://f64-zpg-r.zdn.vn/bean2.jpg"],
+      delaySeconds: 5,
+    });
+    ledger.markPendingPhotoJobCompleted(job2);
+    assert.equal(
+      ledger.listDuePendingPhotoJobs(10, new Date(Date.now() + 60_000).toISOString()).length,
+      0
+    );
+
+    // 4. ADM Outgoing Bill Zero-Silent-Drop tests
+    // Start group with +10,000,000 đ owed to Idol (Dư +10,000,000 đ)
+    ledger.setTargetBalance({ groupId: grp.id, targetBalance: 10_000_000 });
+    ledger.upsertAdmin({
+      zaloUserId: "u-adm-tung",
+      displayName: "Nguyễn Duy Tùng",
+      role: "owner",
+    });
+    const BOT_OWN_UID = "u-bot-holy-999";
+
+    // 4a. Manual bill sent directly from Bot's own Zalo account ("Hồ Ly") MUST be treated as Owner ADM outgoing (-3,000,000 đ)!
+    const botSelfBill = await processor.handleImageMessage({
+      group: grp,
+      senderZaloId: BOT_OWN_UID,
+      senderName: "Hồ Ly",
+      botOwnZaloId: BOT_OWN_UID,
+      imageBuffer: Buffer.from("bot-self-manual-bill-1"),
+      originalExt: ".jpg",
+      preParsed: {
+        documentType: "transfer_bill",
+        isTransferBill: true,
+        transferStatus: "success",
+        amount: 3_000_000,
+        currency: "VND",
+        bankName: "Techcombank",
+        senderName: "NGUYEN DUY TUNG",
+        senderAccount: null,
+        receiverName: "TRAN THI IDOL",
+        receiverAccount: "19038889990001",
+        receiverBank: "Techcombank",
+        transactionCode: "FT2612030001",
+        transferTime: "2026-12-03 16:00:00",
+        memo: "Tra tien dau",
+        confidence: 0.96,
+        reasoning: "Valid TCB transfer",
+      },
+    });
+    assert.equal(botSelfBill.bill?.direction, "outgoing");
+    assert.equal(botSelfBill.bill?.status, "approved");
+    assert.equal(ledger.getCurrentBalance(grp.id), 7_000_000);
+    assert.ok(botSelfBill.replyText?.includes("Đã chuyển: - 3.000.000"));
+
+    // 4b. Cropped ADM bill (transferStatus="unknown" because top checkmark cropped, confidence=0.79, has bank/receiver evidence) -> auto-approves (-2,000,000 đ)!
+    const croppedAdmBill = await processor.handleImageMessage({
+      group: grp,
+      senderZaloId: "u-adm-tung",
+      senderName: "Nguyễn Duy Tùng",
+      botOwnZaloId: BOT_OWN_UID,
+      imageBuffer: Buffer.from("cropped-adm-bill-2"),
+      originalExt: ".jpg",
+      preParsed: {
+        documentType: "transfer_bill",
+        isTransferBill: true,
+        transferStatus: "unknown",
+        amount: 2_000_000,
+        currency: "VND",
+        bankName: "MB Bank",
+        senderName: null,
+        senderAccount: null,
+        receiverName: "TRAN THI IDOL",
+        receiverAccount: "19038889990001",
+        receiverBank: "Techcombank",
+        transactionCode: null,
+        transferTime: "16:05 03/12/2026",
+        memo: null,
+        confidence: 0.79,
+        reasoning: "Top header cropped, amount & receiver clear",
+      },
+    });
+    assert.equal(croppedAdmBill.bill?.direction, "outgoing");
+    assert.equal(croppedAdmBill.bill?.status, "approved");
+    assert.equal(ledger.getCurrentBalance(grp.id), 5_000_000);
+    assert.ok(croppedAdmBill.replyText?.includes("Đã chuyển: - 2.000.000"));
+
+    // 4c. Very blurry ADM bill (confidence=0.65, transferStatus="pending") -> stays pending AND replies with 1-line `duyet Bxxxx` (ZERO silent drop!)
+    const blurryAdmBill = await processor.handleImageMessage({
+      group: grp,
+      senderZaloId: "u-adm-tung",
+      senderName: "Nguyễn Duy Tùng",
+      botOwnZaloId: BOT_OWN_UID,
+      imageBuffer: Buffer.from("blurry-adm-bill-3"),
+      originalExt: ".jpg",
+      preParsed: {
+        documentType: "transfer_bill",
+        isTransferBill: true,
+        transferStatus: "pending",
+        amount: 1_500_000,
+        currency: "VND",
+        bankName: "Vietcombank",
+        senderName: null,
+        senderAccount: null,
+        receiverName: "TRAN THI IDOL",
+        receiverAccount: null,
+        receiverBank: null,
+        transactionCode: null,
+        transferTime: null,
+        memo: null,
+        confidence: 0.65,
+        reasoning: "Blurry screenshot, status unclear",
+      },
+    });
+    assert.equal(blurryAdmBill.bill?.direction, "outgoing");
+    assert.equal(blurryAdmBill.bill?.status, "pending");
+    assert.equal(ledger.getCurrentBalance(grp.id), 5_000_000);
+    assert.ok(blurryAdmBill.replyText && blurryAdmBill.replyText.includes(`duyet ${blurryAdmBill.bill?.shortCode}`));
+
+    // 4d. Non-ADM pending bill STILL stays silent (replyText === null) to preserve zero chat spam!
+    const nonAdmPending = await processor.handleImageMessage({
+      group: grp,
+      senderZaloId: "u-idol-guest",
+      senderName: "Khách",
+      botOwnZaloId: BOT_OWN_UID,
+      imageBuffer: Buffer.from("non-adm-blurry-4"),
+      originalExt: ".jpg",
+      preParsed: {
+        documentType: "transfer_bill",
+        isTransferBill: true,
+        transferStatus: "pending",
+        amount: 1_000_000,
+        currency: "VND",
+        bankName: "BIDV",
+        senderName: "KHACH",
+        senderAccount: null,
+        receiverName: "RANDOM",
+        receiverAccount: "99999999",
+        receiverBank: "BIDV",
+        transactionCode: null,
+        transferTime: null,
+        memo: null,
+        confidence: 0.65,
+        reasoning: "Unclear guest screenshot",
+      },
+    });
+    assert.equal(nonAdmPending.bill?.direction, "incoming");
+    assert.equal(nonAdmPending.bill?.status, "pending");
+    assert.equal(nonAdmPending.replyText, null);
   } finally {
     db.close();
     fs.rmSync(tempUploads, { recursive: true, force: true });

@@ -342,6 +342,35 @@ export class AppDatabase {
         claimed_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_bigo_claims_time ON bigo_official_review_claims(claimed_at DESC);
+
+      CREATE TABLE IF NOT EXISTS zalo_processed_messages (
+        msg_id TEXT PRIMARY KEY,
+        zalo_group_id TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_zalo_proc_created ON zalo_processed_messages(created_at ASC);
+
+      CREATE TABLE IF NOT EXISTS pending_photo_jobs (
+        id TEXT PRIMARY KEY,
+        group_id TEXT NOT NULL,
+        zalo_group_id TEXT NOT NULL,
+        sender_zalo_id TEXT NOT NULL,
+        sender_name TEXT NOT NULL,
+        msg_id TEXT,
+        cli_msg_id TEXT,
+        caption TEXT,
+        quote_json TEXT,
+        urls_json TEXT NOT NULL,
+        local_file_path TEXT,
+        original_ext TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_retry_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pending_photo_due ON pending_photo_jobs(status, next_retry_at ASC);
     `);
 
     // Safe forward migration for existing DB files

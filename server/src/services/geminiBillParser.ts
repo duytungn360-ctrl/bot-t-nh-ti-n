@@ -380,29 +380,57 @@ export class GeminiBillParser {
     }
 
     return this.ocrSemaphore.run(async () => {
-      // Normalize image via sharp to standard JPEG (max 1600px) so WebP/HEIC/PNG all work smoothly
-      const normalizedBuffer = await sharp(imageBuffer)
-        .rotate()
-        .resize({ width: 1600, height: 2200, fit: "inside", withoutEnlargement: true })
-        .jpeg({ quality: 88 })
-        .toBuffer();
+      // Normalize image via sharp to crisp white-backed JPEG (max 1600px) so transparent PNGs,
+      // WebP, rotated mobile screenshots all OCR cleanly; fall back to raw buffer if sharp rejects an exotic codec!
+      let inlineMime = "image/jpeg";
+      let base64Data: string;
+      try {
+        const normalizedBuffer = await sharp(imageBuffer)
+          .rotate()
+          .flatten({ background: "#ffffff" })
+          .resize({ width: 1600, height: 2200, fit: "inside", withoutEnlargement: true })
+          .jpeg({ quality: 90 })
+          .toBuffer();
+        base64Data = normalizedBuffer.toString("base64");
+      } catch {
+        if (
+          imageBuffer.length >= 4 &&
+          imageBuffer[0] === 0x89 &&
+          imageBuffer[1] === 0x50 &&
+          imageBuffer[2] === 0x4e &&
+          imageBuffer[3] === 0x47
+        ) {
+          inlineMime = "image/png";
+        } else if (
+          imageBuffer.length >= 12 &&
+          imageBuffer.subarray(0, 4).toString("ascii") === "RIFF" &&
+          imageBuffer.subarray(8, 12).toString("ascii") === "WEBP"
+        ) {
+          inlineMime = "image/webp";
+        } else {
+          inlineMime = "image/jpeg";
+        }
+        base64Data = imageBuffer.toString("base64");
+      }
 
-      const base64Data = normalizedBuffer.toString("base64");
       const ai = new GoogleGenAI({ apiKey });
-      const model = this.config.getGeminiModel();
+      const primaryModel = this.config.getGeminiModel();
+      const fallbackModel =
+        primaryModel.toLowerCase() === "gemini-2.5-flash" ? "gemini-2.0-flash" : "gemini-2.5-flash";
 
       let userPrompt = "Hãy kiểm tra ảnh này và trích xuất thông tin biên lai chuyển khoản theo đúng JSON schema.";
       if (contextHint?.memberNames && contextHint.memberNames.length > 0) {
         userPrompt += `\nGợi ý ngữ cảnh: ảnh được gửi trong nhóm "${contextHint.groupName ?? "Zalo"}" gồm các thành viên: ${contextHint.memberNames.join(", ")}. (Chỉ dùng để tham khảo chính tả tên nếu chữ mờ, tuyệt đối không bịa thông tin không có trên ảnh.)`;
       }
 
-      const parsed = await executeWithRetry(async () => {
+      const parsed = await executeWithRetry(async (attempt) => {
+        const activeModel = attempt >= 3 ? fallbackModel : primaryModel;
         const response = await ai.models.generateContent({
-          model,
+          model: activeModel,
           contents: [
             {
               inlineData: {
-                mimeType: "image/jpeg",
+                mimeType: inlineMime,
                 data: base64Data,
               },
             },

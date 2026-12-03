@@ -2213,6 +2213,20 @@ export class LedgerService {
       )
       .run(outboxCutoff);
 
+    const procMsgCutoff = new Date(nowMs - 7 * 24 * 60 * 60_000).toISOString();
+    try {
+      this.db
+        .prepare("DELETE FROM zalo_processed_messages WHERE created_at < ?")
+        .run(procMsgCutoff);
+      this.db
+        .prepare(
+          "DELETE FROM pending_photo_jobs WHERE status IN ('completed', 'failed') AND updated_at < ?"
+        )
+        .run(procMsgCutoff);
+    } catch {
+      // non-fatal
+    }
+
     let prunedReceiptImages = 0;
     let prunedQrImages = 0;
     let prunedBackups = 0;
@@ -2301,6 +2315,7 @@ export class LedgerService {
       const tempSubdirs: Array<{ dir: string; prefix: string }> = [
         { dir: path.join(options.uploadsDir, "qr"), prefix: "vietqr-" },
         { dir: path.join(options.uploadsDir, "bigo-reminders"), prefix: "remind-" },
+        { dir: path.join(options.uploadsDir, "retry-queue"), prefix: "retry-" },
       ];
       for (const sub of tempSubdirs) {
         if (!fs.existsSync(sub.dir)) continue;
@@ -2308,7 +2323,7 @@ export class LedgerService {
           const qrEntries = fs.readdirSync(sub.dir, { withFileTypes: true });
           for (const entry of qrEntries) {
             if (!entry.isFile()) continue;
-            if (!entry.name.startsWith(sub.prefix) || !entry.name.endsWith(".png")) continue;
+            if (!entry.name.startsWith(sub.prefix)) continue;
             const fullPath = path.join(sub.dir, entry.name);
             try {
               const st = fs.statSync(fullPath);
@@ -2378,5 +2393,200 @@ export class LedgerService {
       prunedBackups,
       freedBytes,
     };
+  }
+
+  // ==================== DURABLE ZALO MESSAGE DEDUP & PHOTO RETRY QUEUE ====================
+
+  public hasZaloMessageBeenProcessed(msgId: string): boolean {
+    const clean = msgId.trim();
+    if (!clean) return false;
+    const row = this.db
+      .prepare("SELECT 1 FROM zalo_processed_messages WHERE msg_id = ? LIMIT 1")
+      .get(clean);
+    return Boolean(row);
+  }
+
+  public markZaloMessageProcessed(msgId: string, zaloGroupId?: string | null): void {
+    const clean = msgId.trim();
+    if (!clean) return;
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO zalo_processed_messages (msg_id, zalo_group_id, created_at)
+         VALUES (?, ?, ?)`
+      )
+      .run(clean, zaloGroupId ?? null, new Date().toISOString());
+  }
+
+  public getZaloLastGroupCursor(): { actionId: string | null; tsMs: number } {
+    const actionId = this.database.getSetting("zalo_last_group_action_id")?.trim() || null;
+    const rawTs = Number(this.database.getSetting("zalo_last_group_msg_ts") ?? "0");
+    return {
+      actionId,
+      tsMs: Number.isFinite(rawTs) && rawTs > 0 ? rawTs : 0,
+    };
+  }
+
+  public saveZaloLastGroupCursor(actionId: string | null, tsMs: number): void {
+    const cur = this.getZaloLastGroupCursor();
+    if (Number.isFinite(tsMs) && tsMs >= cur.tsMs) {
+      this.database.setSetting("zalo_last_group_msg_ts", String(Math.floor(tsMs)));
+      if (actionId && actionId.trim()) {
+        this.database.setSetting("zalo_last_group_action_id", actionId.trim());
+      }
+    } else if (actionId && actionId.trim() && !cur.actionId) {
+      this.database.setSetting("zalo_last_group_action_id", actionId.trim());
+    }
+  }
+
+  public enqueuePendingPhotoJob(params: {
+    groupId: string;
+    zaloGroupId: string;
+    senderZaloId: string;
+    senderName: string;
+    msgId?: string | null;
+    cliMsgId?: string | null;
+    caption?: string | null;
+    quoteJson?: string | null;
+    urls: string[];
+    localFilePath?: string | null;
+    originalExt?: string | null;
+    lastError?: string | null;
+    delaySeconds?: number;
+  }): string {
+    if (params.msgId?.trim()) {
+      const existing = this.db
+        .prepare("SELECT id FROM pending_photo_jobs WHERE msg_id = ? AND status = 'pending' LIMIT 1")
+        .get(params.msgId.trim()) as { id: string } | undefined;
+      if (existing) return existing.id;
+    }
+    const id = crypto.randomUUID();
+    const now = new Date();
+    const delayMs = Math.max(5, params.delaySeconds ?? 15) * 1000;
+    const nextRetryAt = new Date(now.getTime() + delayMs).toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO pending_photo_jobs (
+          id, group_id, zalo_group_id, sender_zalo_id, sender_name,
+          msg_id, cli_msg_id, caption, quote_json, urls_json,
+          local_file_path, original_ext, attempts, next_retry_at, status, last_error, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'pending', ?, ?, ?)`
+      )
+      .run(
+        id,
+        params.groupId,
+        params.zaloGroupId,
+        params.senderZaloId,
+        params.senderName,
+        params.msgId?.trim() || null,
+        params.cliMsgId?.trim() || null,
+        params.caption ?? null,
+        params.quoteJson ?? null,
+        JSON.stringify(params.urls),
+        params.localFilePath ?? null,
+        params.originalExt ?? null,
+        nextRetryAt,
+        params.lastError?.slice(0, 400) ?? null,
+        now.toISOString(),
+        now.toISOString()
+      );
+    return id;
+  }
+
+  public listDuePendingPhotoJobs(limit = 15, nowIso = new Date().toISOString()): Array<{
+    id: string;
+    groupId: string;
+    zaloGroupId: string;
+    senderZaloId: string;
+    senderName: string;
+    msgId: string | null;
+    cliMsgId: string | null;
+    caption: string | null;
+    quoteJson: string | null;
+    urls: string[];
+    localFilePath: string | null;
+    originalExt: string | null;
+    attempts: number;
+    lastError: string | null;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM pending_photo_jobs
+         WHERE status = 'pending' AND next_retry_at <= ?
+         ORDER BY created_at ASC
+         LIMIT ?`
+      )
+      .all(nowIso, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => {
+      let urls: string[] = [];
+      try {
+        const parsed = JSON.parse(String(r.urls_json || "[]"));
+        if (Array.isArray(parsed)) urls = parsed.map((u) => String(u)).filter(Boolean);
+      } catch {
+        urls = [];
+      }
+      return {
+        id: String(r.id),
+        groupId: String(r.group_id),
+        zaloGroupId: String(r.zalo_group_id),
+        senderZaloId: String(r.sender_zalo_id),
+        senderName: String(r.sender_name),
+        msgId: r.msg_id ? String(r.msg_id) : null,
+        cliMsgId: r.cli_msg_id ? String(r.cli_msg_id) : null,
+        caption: r.caption ? String(r.caption) : null,
+        quoteJson: r.quote_json ? String(r.quote_json) : null,
+        urls,
+        localFilePath: r.local_file_path ? String(r.local_file_path) : null,
+        originalExt: r.original_ext ? String(r.original_ext) : null,
+        attempts: Number(r.attempts ?? 1),
+        lastError: r.last_error ? String(r.last_error) : null,
+      };
+    });
+  }
+
+  public updatePendingPhotoJobLocalFile(id: string, localFilePath: string, originalExt: string): void {
+    this.db
+      .prepare(
+        "UPDATE pending_photo_jobs SET local_file_path = ?, original_ext = ?, updated_at = ? WHERE id = ?"
+      )
+      .run(localFilePath, originalExt, new Date().toISOString(), id);
+  }
+
+  public markPendingPhotoJobCompleted(id: string): void {
+    this.db
+      .prepare("UPDATE pending_photo_jobs SET status = 'completed', last_error = NULL, updated_at = ? WHERE id = ?")
+      .run(new Date().toISOString(), id);
+  }
+
+  public markPendingPhotoJobRetry(
+    id: string,
+    errorMessage: string
+  ): { permanentFail: boolean; attempts: number } {
+    const row = this.db
+      .prepare("SELECT attempts FROM pending_photo_jobs WHERE id = ? LIMIT 1")
+      .get(id) as { attempts: number } | undefined;
+    if (!row) return { permanentFail: true, attempts: 0 };
+    const nextAttempts = Number(row.attempts ?? 1) + 1;
+    const backoffSeconds = [15, 30, 60, 120, 300];
+    const maxAttempts = 6;
+    const permanentFail = nextAttempts > maxAttempts;
+    const now = new Date();
+    const delaySec = backoffSeconds[Math.min(nextAttempts - 2, backoffSeconds.length - 1)] ?? 300;
+    const nextRetryAt = new Date(now.getTime() + delaySec * 1000).toISOString();
+
+    this.db
+      .prepare(
+        `UPDATE pending_photo_jobs
+         SET attempts = ?, status = ?, next_retry_at = ?, last_error = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        nextAttempts,
+        permanentFail ? "failed" : "pending",
+        nextRetryAt,
+        errorMessage.slice(0, 400),
+        now.toISOString(),
+        id
+      );
+    return { permanentFail, attempts: nextAttempts };
   }
 }
