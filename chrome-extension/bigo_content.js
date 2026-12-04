@@ -9,7 +9,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.34";
+  const SCRIPT_VERSION = "2.8.35";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -347,6 +347,30 @@
       .replace(/2/g, "z");
   }
 
+  function collapseRepeatedChars(str) {
+    return String(str || "").replace(/(.)\1+/g, "$1");
+  }
+
+  function boundedLevenshtein(a, b, maxDist = 2) {
+    const m = a.length;
+    const n = b.length;
+    if (Math.abs(m - n) > maxDist) return maxDist + 1;
+    let prev = Array.from({ length: n + 1 }, (_, j) => j);
+    for (let i = 1; i <= m; i++) {
+      const curr = [i];
+      let rowMin = i;
+      for (let j = 1; j <= n; j++) {
+        const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+        const val = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+        curr.push(val);
+        if (val < rowMin) rowMin = val;
+      }
+      if (rowMin > maxDist) return maxDist + 1;
+      prev = curr;
+    }
+    return prev[n];
+  }
+
   function pickBestTimeMatch(matches, targetTime) {
     if (matches.length === 0) return null;
     if (matches.length === 1) return matches[0];
@@ -418,6 +442,50 @@
         return {
           hit: fuzzyMatches[0],
           matches: fuzzyMatches,
+        };
+      }
+    }
+
+    // Tier 4A: Repeated-character OCR miscount & minor OCR typo recovery (e.g. "Miu999999999" read as 8 or 10 nines,
+    // or "rn"<->"m", missing "_"/"."). Requires ALL 5 ironclad invariants:
+    //  1) exact USD (< $0.01)  2) exact orderTime to the second  3) exact beans (when present)
+    //  4) identical collapsed repeat skeleton OR confusable edit-distance <= 2  5) UNIQUE single card!
+    if (targetTime.length >= 19 && targetIdNorm.length >= 3) {
+      const targetSkel = ocrConfusableSkeleton(targetIdNorm);
+      const targetCollapsed = collapseRepeatedChars(targetSkel);
+      const repeatOrTypoMatches = cards.filter((c) => {
+        if (Math.abs(c.usdAmount - targetUsd) >= 0.01) return false;
+        if (c.orderTime !== targetTime) return false;
+        if (targetBeans > 0 && c.beansAmount > 0 && c.beansAmount !== targetBeans) return false;
+        const cardSkel = ocrConfusableSkeleton(c.bigoIdNorm);
+        if (collapseRepeatedChars(cardSkel) === targetCollapsed) return true;
+        if (Math.min(cardSkel.length, targetSkel.length) >= 4 && boundedLevenshtein(cardSkel, targetSkel, 2) <= 2) {
+          return true;
+        }
+        return false;
+      });
+      if (repeatOrTypoMatches.length === 1) {
+        return {
+          hit: repeatOrTypoMatches[0],
+          matches: repeatOrTypoMatches,
+        };
+      }
+    }
+
+    // Tier 4B: Repeated-character OCR count off-by-1..2 on cropped bills (no orderTime)
+    // Requires: exact USD + exact beans + identical collapsed skeleton + length diff <= 2 + UNIQUE single card!
+    if (!targetTime && targetBeans > 0 && targetIdNorm.length >= 5) {
+      const targetCollapsed = collapseRepeatedChars(ocrConfusableSkeleton(targetIdNorm));
+      const croppedRepeatMatches = cards.filter((c) => {
+        if (Math.abs(c.usdAmount - targetUsd) >= 0.01) return false;
+        if (c.beansAmount !== targetBeans) return false;
+        if (Math.abs(c.bigoIdNorm.length - targetIdNorm.length) > 2) return false;
+        return collapseRepeatedChars(ocrConfusableSkeleton(c.bigoIdNorm)) === targetCollapsed;
+      });
+      if (croppedRepeatMatches.length === 1) {
+        return {
+          hit: croppedRepeatMatches[0],
+          matches: croppedRepeatMatches,
         };
       }
     }
@@ -1214,8 +1282,25 @@
     return true;
   }
 
+  function hasNonDefaultPortalFilterInDom() {
+    const triggers = getPortalFilterTriggers();
+    if (triggers.length < 2) return false;
+    const t0 = normalizeStatusText(triggers[0]?.textContent || "");
+    const t1 = normalizeStatusText(triggers[1]?.textContent || "");
+    const t0Default = !t0 || t0.includes("trang thai nap") || t0.includes("toan bo") || t0.includes("all");
+    const t1Default =
+      !t1 || t1.includes("xac nhan trang thai") || t1.includes("toan bo") || t1.includes("all");
+    return !t0Default || !t1Default;
+  }
+
   async function resetPortalFiltersToAll(shouldAbort = () => false) {
     await closePortalFilterMenuIfOpen();
+    const domDirty = hasNonDefaultPortalFilterInDom();
+    if (domDirty) {
+      portalFiltersDirty = true;
+      activeRechargeFilter = "unknown";
+      activeConfirmFilter = "unknown";
+    }
     if (!portalFiltersDirty && activeRechargeFilter === "all" && activeConfirmFilter === "all") return true;
     return applyPortalStatusFilters({ recharge: "all", confirm: "all" }, shouldAbort);
   }
@@ -1625,8 +1710,8 @@
     );
     await sleep(120);
 
-    // Ensure portal filters are reset to "Toàn bộ" & month is current calendar month if an aborted sweep left them changed
-    if (portalFiltersDirty || getOpenPortalFilterModal()) {
+    // Ensure portal filters are reset to "Toàn bộ" & month is current calendar month if an aborted sweep or manual click left them changed
+    if (portalFiltersDirty || getOpenPortalFilterModal() || hasNonDefaultPortalFilterInDom()) {
       await resetPortalFiltersToAll(() => false);
     }
     const curMonth = getCurrentCalendarMonth();
@@ -3831,6 +3916,8 @@
       if (!isOnWithdrawOrderListRoute()) {
         await closeFollowUpConfirmModalIfOpen().catch(() => undefined);
         location.hash = "#/withdrawOrderList";
+        activeRechargeFilter = "all";
+        activeConfirmFilter = "all";
         portalFiltersDirty = false;
       }
       if (!shouldYield() && isOnWithdrawOrderListRoute()) {
