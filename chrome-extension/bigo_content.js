@@ -9,7 +9,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.28";
+  const SCRIPT_VERSION = "2.8.29";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -2049,11 +2049,16 @@
       document.querySelector(".withdraw-order-detail .title")?.textContent ||
       document.querySelector("header.order-list-detail-header-status")?.textContent ||
       "";
-    const detailStatus = document.querySelector("article.order-info .detail.orange")?.textContent || "";
-    if (isPortalStatusUnpaidText(titleStatus) || isPortalStatusUnpaidText(detailStatus)) return true;
+    const detailTexts = Array.from(
+      document.querySelectorAll("article.order-info .detail, article.order-info .detail.orange")
+    ).map((el) => el.textContent || "");
+    const combinedDetails = detailTexts.join(" | ");
+    if (isPortalStatusUnpaidText(titleStatus) || isPortalStatusUnpaidText(combinedDetails)) {
+      return true;
+    }
     if (
       allowUnaccepted &&
-      (isPortalStatusUnacceptedText(titleStatus) || isPortalStatusUnacceptedText(detailStatus))
+      (isPortalStatusUnacceptedText(titleStatus) || isPortalStatusUnacceptedText(combinedDetails))
     ) {
       return true;
     }
@@ -2174,24 +2179,42 @@
   }
 
   function findFollowUpConfirmButton() {
-    const dialog = document.querySelector(".withdraw-follow-confirm");
-    if (!dialog) return null;
-    try {
-      const cs = window.getComputedStyle(dialog);
-      if (cs.display === "none" || cs.visibility === "hidden") return null;
-    } catch {
-      return null;
+    const isVisibleDialog = (el) => {
+      if (!el) return false;
+      try {
+        const cs = window.getComputedStyle(el);
+        return cs.display !== "none" && cs.visibility !== "hidden" && el.getBoundingClientRect().height > 20;
+      } catch {
+        return false;
+      }
+    };
+    const extractConfirm = (dialog) => {
+      if (!isVisibleDialog(dialog)) return null;
+      const btn =
+        dialog.querySelector(".btns .btn.confirm") ||
+        Array.from(dialog.querySelectorAll(".btn")).find((el) => {
+          const t = normalizeStatusText(el.textContent || "").trim();
+          return t === "xac nhan" || t === "confirm";
+        });
+      if (!btn) return null;
+      const textNorm = normalizeStatusText(btn.textContent || "").trim();
+      if (!textNorm.includes("xac nhan") && !textNorm.includes("confirm")) return null;
+      return btn;
+    };
+
+    const primary = extractConfirm(document.querySelector(".withdraw-follow-confirm"));
+    if (primary) return primary;
+
+    // Fallback for any non-checkbox confirm dialog opened by "Từ mình theo dõi" on "Không nhận đơn đặt"
+    const dialogs = Array.from(
+      document.querySelectorAll(".mask-box .dialog-container > div, .mask-box .dialog-container")
+    );
+    for (const d of dialogs) {
+      if (d.querySelector('input[type="checkbox"]')) continue;
+      const hit = extractConfirm(d);
+      if (hit) return hit;
     }
-    const btn =
-      dialog.querySelector(".btns .btn.confirm") ||
-      Array.from(dialog.querySelectorAll(".btn")).find((el) => {
-        const t = normalizeStatusText(el.textContent || "").trim();
-        return t === "xac nhan" || t === "confirm";
-      });
-    if (!btn) return null;
-    const textNorm = normalizeStatusText(btn.textContent || "").trim();
-    if (!textNorm.includes("xac nhan") && !textNorm.includes("confirm")) return null;
-    return btn;
+    return null;
   }
 
   async function closeFollowUpConfirmModalIfOpen() {
@@ -2536,20 +2559,22 @@
       );
       actionLink.click();
 
-      // Wait for detail route + primary confirm button
+      // Wait for detail route + either "Xác nhận thanh toán" OR (for "Không nhận đơn đặt") "Từ mình theo dõi"
       await waitForCondition(
         () =>
           shouldYield() ||
-          (isOnWithdrawOrderDetailRoute() && Boolean(findConfirmPaymentPrimaryButton(isUnaccepted))),
+          (isOnWithdrawOrderDetailRoute() &&
+            (Boolean(findConfirmPaymentPrimaryButton(isUnaccepted)) ||
+              (isUnaccepted && Boolean(findFollowUpPrimaryButton())))),
         6000,
-        60
+        55
       );
       if (shouldYield()) {
         abortedBeforeConfirm = true;
         return { status: "aborted" };
       }
       if (!isOnWithdrawOrderDetailRoute()) {
-        locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
+        locallyAttemptedFollowUpKeys.set(claimKey, Date.now() - (FOLLOWUP_COOLDOWN_MS - RETRY_SHORT_COOLDOWN_MS));
         void callApi("/api/bigo/auto-followup/log", "POST", {
           actionType,
           bigoId: card.bigoId,
@@ -2576,34 +2601,99 @@
         return { status: "already_changed" };
       }
 
-      const payBtn = findConfirmPaymentPrimaryButton(isUnaccepted);
-      if (!payBtn) {
-        locallyAttemptedFollowUpKeys.set(claimKey, Date.now() - (FOLLOWUP_COOLDOWN_MS - RETRY_SHORT_COOLDOWN_MS));
-        void callApi("/api/bigo/auto-followup/log", "POST", {
-          actionType,
-          bigoId: card.bigoId,
-          usdAmount: card.usdAmount,
-          beansAmount: card.beansAmount,
-          orderTime: card.orderTime,
-          portalOrderKey: card.portalOrderKey,
-          portalNickname: card.nickname,
-          succeeded: false,
-          detail: `Không thấy nút xác nhận trên trang chi tiết (${statusLabel})`,
-        });
-        return { status: "failed" };
+      // Stage A (for "Không nhận đơn đặt"): click "Từ mình theo dõi" (+ confirm popup if shown)
+      // so Bigo flips the order into "Đã nhận đơn đặt" & reveals "Xác nhận thanh toán"!
+      if (isUnaccepted && !findConfirmPaymentPrimaryButton(false)) {
+        const followBtn = findFollowUpPrimaryButton();
+        if (followBtn) {
+          setStatus(
+            `⚡ Đơn ${card.bigoId} ($${card.usdAmount}) Không nhận đơn đặt — bấm "Từ mình theo dõi" → "Xác nhận thanh toán"...`,
+            "warn"
+          );
+          dispatchRealClick(followBtn);
+
+          await waitForCondition(
+            () =>
+              shouldYield() ||
+              Boolean(findFollowUpConfirmButton()) ||
+              Boolean(findPaymentConfirmModalElements()) ||
+              Boolean(findConfirmPaymentPrimaryButton(false)),
+            3500,
+            45
+          );
+          if (shouldYield()) {
+            abortedBeforeConfirm = true;
+            return { status: "aborted" };
+          }
+
+          const followConfirmBtn = findFollowUpConfirmButton();
+          if (followConfirmBtn) {
+            dispatchRealClick(followConfirmBtn);
+            await waitForCondition(
+              () =>
+                shouldYield() ||
+                (!findFollowUpConfirmButton() &&
+                  (Boolean(findConfirmPaymentPrimaryButton(false)) || !isOnWithdrawOrderDetailRoute())),
+              5000,
+              55
+            );
+            if (shouldYield()) {
+              abortedBeforeConfirm = true;
+              return { status: "aborted" };
+            }
+          }
+
+          // Wait briefly for "Xác nhận thanh toán" button to render right after claiming
+          if (isOnWithdrawOrderDetailRoute() && !findPaymentConfirmModalElements()) {
+            await waitForCondition(
+              () => shouldYield() || Boolean(findConfirmPaymentPrimaryButton(false)),
+              3500,
+              55
+            );
+            if (shouldYield()) {
+              abortedBeforeConfirm = true;
+              return { status: "aborted" };
+            }
+          }
+          await sleepInterruptible(80, shouldYield);
+        }
       }
 
-      dispatchRealClick(payBtn);
+      // Stage B: Click "Xác nhận thanh toán" -> tick "Tôi đã đọc và đồng ý" -> click "Xác nhận"!
+      if (!findPaymentConfirmModalElements()) {
+        const payBtn = findConfirmPaymentPrimaryButton(isUnaccepted);
+        if (!payBtn) {
+          locallyAttemptedFollowUpKeys.set(
+            claimKey,
+            Date.now() - (FOLLOWUP_COOLDOWN_MS - RETRY_SHORT_COOLDOWN_MS)
+          );
+          void sendBg({ type: "RELEASE_BIGO_FOLLOWUP_LOCK", portalOrderKey: claimKey });
+          void callApi("/api/bigo/auto-followup/log", "POST", {
+            actionType,
+            bigoId: card.bigoId,
+            usdAmount: card.usdAmount,
+            beansAmount: card.beansAmount,
+            orderTime: card.orderTime,
+            portalOrderKey: card.portalOrderKey,
+            portalNickname: card.nickname,
+            succeeded: false,
+            detail: `Không thấy nút "Xác nhận thanh toán" trên trang chi tiết (${statusLabel})`,
+          });
+          return { status: "failed" };
+        }
 
-      // Wait for agreement confirmation dialog with checkbox + "Xác nhận"
-      await waitForCondition(
-        () => shouldYield() || Boolean(findPaymentConfirmModalElements()),
-        4000,
-        45
-      );
-      if (shouldYield()) {
-        abortedBeforeConfirm = true;
-        return { status: "aborted" };
+        dispatchRealClick(payBtn);
+
+        // Wait for agreement confirmation dialog with checkbox + "Xác nhận"
+        await waitForCondition(
+          () => shouldYield() || Boolean(findPaymentConfirmModalElements()),
+          4000,
+          45
+        );
+        if (shouldYield()) {
+          abortedBeforeConfirm = true;
+          return { status: "aborted" };
+        }
       }
 
       const modal = findPaymentConfirmModalElements();
