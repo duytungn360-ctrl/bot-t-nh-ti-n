@@ -893,13 +893,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "ACQUIRE_BIGO_FOLLOWUP_LOCK") {
     const key = String(message.portalOrderKey || "").trim();
     const now = Date.now();
-    const cooldownMs = 60 * 60_000;
+    // "Chưa thanh toán" (pay::) & "Không nhận đơn đặt" (unacc::) flip status off the list as soon as Bigo accepts;
+    // use a short 45s anti-double-click guard so a transient error NEVER locks an unpaid order for 60 minutes!
+    const isUnpaidOrUnacceptedKey = key.startsWith("pay::") || key.startsWith("unacc::");
+    const cooldownMs = isUnpaidOrUnacceptedKey ? 45_000 : 60 * 60_000;
     if (!key) {
       sendResponse({ ok: false, allowed: false });
       return false;
     }
     for (const [k, ts] of bigoFollowUpLocks.entries()) {
-      if (now - ts >= cooldownMs) bigoFollowUpLocks.delete(k);
+      const kCooldown = k.startsWith("pay::") || k.startsWith("unacc::") ? 45_000 : 60 * 60_000;
+      if (now - ts >= kCooldown) bigoFollowUpLocks.delete(k);
     }
     const prev = bigoFollowUpLocks.get(key) || 0;
     if (now - prev < cooldownMs) {

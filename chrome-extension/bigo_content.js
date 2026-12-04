@@ -9,7 +9,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.35";
+  const SCRIPT_VERSION = "2.8.36";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -105,7 +105,8 @@
   const QUICK_FILTER_CHECK_INTERVAL_MS = 20_000; // Every 20s zero-F5 live Bigo filter check for Chưa thanh toán / Không nhận đơn đặt!
   const IDLE_BEFORE_QUICK_FILTER_MS = 5_000; // 5s idle after withdrawal bill before 20s live filter check
   const FOLLOWUP_COOLDOWN_MS = 60 * 60_000;
-  const RETRY_SHORT_COOLDOWN_MS = 3 * 60_000; // Short 3-min retry if a confirm didn't flip status on Bigo
+  const UNPAID_CONFIRM_COOLDOWN_MS = 45_000; // 45s anti-double-click guard for Chưa thanh toán / Không nhận đơn đặt (status flips immediately when confirmed!)
+  const RETRY_SHORT_COOLDOWN_MS = 25_000; // Fast 25s retry if a confirm hiccups or Bigo hasn't flipped status yet
   const UNPAID_CONFIRM_MAX_AGE_MS = 45 * 24 * 60 * 60_000;
   const DEFAULT_AUTO_FOLLOWUP_SINCE = "2026-12-02 20:36:00";
   let serverAutoFollowUpSinceStr = DEFAULT_AUTO_FOLLOWUP_SINCE;
@@ -231,15 +232,19 @@
     return String(location.hash || "").toLowerCase().includes("withdraworderlistdetail");
   }
 
-  function isLocallyFollowUpCoolingDown(portalOrderKey) {
+  function isLocallyFollowUpCoolingDown(portalOrderKey, cooldownMs = FOLLOWUP_COOLDOWN_MS) {
     if (!portalOrderKey) return true;
     const ts = locallyAttemptedFollowUpKeys.get(portalOrderKey);
     if (!ts) return false;
-    if (Date.now() - ts >= FOLLOWUP_COOLDOWN_MS) {
+    if (Date.now() - ts >= cooldownMs) {
       locallyAttemptedFollowUpKeys.delete(portalOrderKey);
       return false;
     }
     return true;
+  }
+
+  function setLocalShortRetryCooldown(key, retryAfterMs = RETRY_SHORT_COOLDOWN_MS, baseCooldownMs = UNPAID_CONFIRM_COOLDOWN_MS) {
+    locallyAttemptedFollowUpKeys.set(key, Date.now() - Math.max(0, baseCooldownMs - retryAfterMs));
   }
 
   function isPortalStatusOfficialReviewText(raw) {
@@ -2117,11 +2122,12 @@
     if (!card || !card.portalOrderKey) return false;
     if (!isPortalStatusUnpaidText(card.portalStatus)) return false;
     const payKey = `pay::${card.portalOrderKey}`;
-    if (serverClaimedFollowUpKeys.has(payKey)) return false;
-    if (isLocallyFollowUpCoolingDown(payKey)) return false;
+    // NOTE: Unlike "Chờ đánh giá chính thức", Bigo immediately removes a confirmed order from "Chưa thanh toán" ->
+    // "Hóa đơn chưa được xác nhận". Never block permanently on 45-day serverClaimedFollowUpKeys if card is STILL unpaid!
+    if (isLocallyFollowUpCoolingDown(payKey, UNPAID_CONFIRM_COOLDOWN_MS)) return false;
     const cardMs = parsePortalDateMs(card.orderTime);
     if (cardMs === null) return false;
-    // Safety window: only auto-confirm unpaid orders placed within the last 14 days
+    // Safety window: only auto-confirm unpaid orders placed within the last 45 days
     if (Date.now() - cardMs > UNPAID_CONFIRM_MAX_AGE_MS) return false;
     return true;
   }
@@ -2130,11 +2136,10 @@
     if (!card || !card.portalOrderKey) return false;
     if (!isPortalStatusUnacceptedText(card.portalStatus)) return false;
     const unaccKey = `unacc::${card.portalOrderKey}`;
-    if (serverClaimedFollowUpKeys.has(unaccKey)) return false;
-    if (isLocallyFollowUpCoolingDown(unaccKey)) return false;
+    if (isLocallyFollowUpCoolingDown(unaccKey, UNPAID_CONFIRM_COOLDOWN_MS)) return false;
     const cardMs = parsePortalDateMs(card.orderTime);
     if (cardMs === null) return false;
-    // Safety window: only auto-confirm unaccepted orders placed within the last 14 days
+    // Safety window: only auto-confirm unaccepted orders placed within the last 45 days
     if (Date.now() - cardMs > UNPAID_CONFIRM_MAX_AGE_MS) return false;
     return true;
   }
@@ -2201,6 +2206,11 @@
       allowUnaccepted &&
       (isPortalStatusUnacceptedText(titleStatus) || isPortalStatusUnacceptedText(combinedDetails))
     ) {
+      return true;
+    }
+    // Bigo ONLY renders an active "Xác nhận thanh toán" primary button when the order is awaiting payment confirmation
+    // (once confirmed it disappears and is replaced by "Liên hệ User").
+    if (Boolean(findConfirmPaymentPrimaryButton(false))) {
       return true;
     }
     return false;
@@ -2750,7 +2760,7 @@
     const actionType = isUnaccepted ? "confirm_unaccepted" : "confirm_payment";
     const statusLabel = isUnaccepted ? "Không nhận đơn đặt" : "Chưa thanh toán";
 
-    if (serverClaimedFollowUpKeys.has(claimKey) || isLocallyFollowUpCoolingDown(claimKey)) {
+    if (isLocallyFollowUpCoolingDown(claimKey, UNPAID_CONFIRM_COOLDOWN_MS)) {
       return { status: "skipped_locked" };
     }
 
@@ -2774,7 +2784,8 @@
 
       const actionLink = card.cardEl?.querySelector(".footer-box a.action-btn") || card.cardEl;
       if (!actionLink) {
-        locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
+        setLocalShortRetryCooldown(claimKey);
+        void sendBg({ type: "RELEASE_BIGO_FOLLOWUP_LOCK", portalOrderKey: claimKey });
         return { status: "failed" };
       }
       if (actionLink.matches?.("a.action-btn")) {
@@ -2784,6 +2795,7 @@
           : isPortalStatusUnpaidText(txt);
         if (!stillMatches) {
           locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
+          void sendBg({ type: "RELEASE_BIGO_FOLLOWUP_LOCK", portalOrderKey: claimKey });
           return { status: "already_changed" };
         }
       }
@@ -2809,7 +2821,8 @@
         return { status: "aborted" };
       }
       if (!isOnWithdrawOrderDetailRoute()) {
-        locallyAttemptedFollowUpKeys.set(claimKey, Date.now() - (FOLLOWUP_COOLDOWN_MS - RETRY_SHORT_COOLDOWN_MS));
+        setLocalShortRetryCooldown(claimKey);
+        void sendBg({ type: "RELEASE_BIGO_FOLLOWUP_LOCK", portalOrderKey: claimKey });
         void callApi("/api/bigo/auto-followup/log", "POST", {
           actionType,
           bigoId: card.bigoId,
@@ -2824,15 +2837,23 @@
         return { status: "failed" };
       }
 
-      if (!(await sleepInterruptible(60, shouldYield))) {
-        abortedBeforeConfirm = true;
-        return { status: "aborted" };
+      // Give Vue detail API up to 2.5s to finish painting status header & action button before evaluating
+      if (!isDetailPageUnpaidOrUnacceptedOrder(isUnaccepted)) {
+        await waitForCondition(
+          () => shouldYield() || isDetailPageUnpaidOrUnacceptedOrder(isUnaccepted),
+          2500,
+          60
+        );
+        if (shouldYield()) {
+          abortedBeforeConfirm = true;
+          return { status: "aborted" };
+        }
       }
 
-      // Safety check: detail page MUST still show unpaid / unaccepted status
+      // Safety check: detail page MUST still show unpaid / unaccepted status (or active "Xác nhận thanh toán" button)
       if (!isDetailPageUnpaidOrUnacceptedOrder(isUnaccepted)) {
-        serverClaimedFollowUpKeys.add(claimKey);
-        locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
+        setLocalShortRetryCooldown(claimKey);
+        void sendBg({ type: "RELEASE_BIGO_FOLLOWUP_LOCK", portalOrderKey: claimKey });
         return { status: "already_changed" };
       }
 
@@ -2898,10 +2919,7 @@
       if (!findPaymentConfirmModalElements()) {
         const payBtn = findConfirmPaymentPrimaryButton(isUnaccepted);
         if (!payBtn) {
-          locallyAttemptedFollowUpKeys.set(
-            claimKey,
-            Date.now() - (FOLLOWUP_COOLDOWN_MS - RETRY_SHORT_COOLDOWN_MS)
-          );
+          setLocalShortRetryCooldown(claimKey);
           void sendBg({ type: "RELEASE_BIGO_FOLLOWUP_LOCK", portalOrderKey: claimKey });
           void callApi("/api/bigo/auto-followup/log", "POST", {
             actionType,
@@ -2926,7 +2944,7 @@
 
       const modal = findPaymentConfirmModalElements();
       if (!modal) {
-        locallyAttemptedFollowUpKeys.set(claimKey, Date.now() - (FOLLOWUP_COOLDOWN_MS - RETRY_SHORT_COOLDOWN_MS));
+        setLocalShortRetryCooldown(claimKey);
         void sendBg({ type: "RELEASE_BIGO_FOLLOWUP_LOCK", portalOrderKey: claimKey });
         void callApi("/api/bigo/auto-followup/log", "POST", {
           actionType,
@@ -2967,7 +2985,7 @@
       }
       if (!isCheckedNow()) {
         await closeFollowUpConfirmModalIfOpen({ allowReloadFallback: false });
-        locallyAttemptedFollowUpKeys.set(claimKey, Date.now() - (FOLLOWUP_COOLDOWN_MS - RETRY_SHORT_COOLDOWN_MS));
+        setLocalShortRetryCooldown(claimKey);
         void sendBg({ type: "RELEASE_BIGO_FOLLOWUP_LOCK", portalOrderKey: claimKey });
         void callApi("/api/bigo/auto-followup/log", "POST", {
           actionType,
@@ -3060,9 +3078,9 @@
         }
       }
 
-      // If Bigo rejected/ignored the click and the card is STILL unpaid/unaccepted, DO NOT lock it permanently!
+      // If Bigo rejected/ignored the click and the card is STILL unpaid/unaccepted, retry quickly in 25s!
       if (!modalClosed || stillUnpaidOnList) {
-        locallyAttemptedFollowUpKeys.set(claimKey, Date.now() - (FOLLOWUP_COOLDOWN_MS - RETRY_SHORT_COOLDOWN_MS));
+        setLocalShortRetryCooldown(claimKey);
         void sendBg({ type: "RELEASE_BIGO_FOLLOWUP_LOCK", portalOrderKey: claimKey });
         void callApi("/api/bigo/auto-followup/log", "POST", {
           actionType,
@@ -3073,13 +3091,12 @@
           portalOrderKey: card.portalOrderKey,
           portalNickname: card.nickname,
           succeeded: false,
-          detail: `Bigo chưa đổi trạng thái sau khi bấm Xác nhận (${statusLabel}) — sẽ tự thử lại sau 3 phút`,
+          detail: `Bigo chưa đổi trạng thái sau khi bấm Xác nhận (${statusLabel}) — sẽ tự thử lại sau 25 giây`,
         });
-        setStatus(`⚠️ Đơn ${card.bigoId} ($${card.usdAmount}) chưa kịp đổi trạng thái — sẽ tự thử lại!`, "warn");
+        setStatus(`⚠️ Đơn ${card.bigoId} ($${card.usdAmount}) chưa kịp đổi trạng thái — sẽ tự thử lại sau 25s!`, "warn");
         return { status: "failed" };
       }
 
-      serverClaimedFollowUpKeys.add(claimKey);
       locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
 
       // Fire backend crop + immediate Zalo reminder asynchronously so UI loop immediately confirms the NEXT order!
@@ -3103,7 +3120,8 @@
       );
       return { status: "confirmed" };
     } catch (err) {
-      locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
+      setLocalShortRetryCooldown(claimKey);
+      void sendBg({ type: "RELEASE_BIGO_FOLLOWUP_LOCK", portalOrderKey: claimKey });
       void callApi("/api/bigo/auto-followup/log", "POST", {
         actionType,
         bigoId: card.bigoId,
