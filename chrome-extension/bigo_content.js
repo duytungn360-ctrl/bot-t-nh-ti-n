@@ -9,7 +9,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.30";
+  const SCRIPT_VERSION = "2.8.31";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -2771,21 +2771,15 @@
 
         dispatchRealClick(payBtn);
 
-        // Wait for agreement confirmation dialog with checkbox + "Xác nhận"
-        await waitForCondition(
-          () => shouldYield() || Boolean(findPaymentConfirmModalElements()),
-          4000,
-          45
-        );
-        if (shouldYield()) {
-          abortedBeforeConfirm = true;
-          return { status: "aborted" };
-        }
+        // Once "Xác nhận thanh toán" has been clicked, finish the ~200ms modal (tick + Xác nhận)
+        // cleanly without aborting halfway so the order is CONFIRMED and the popup is never orphaned!
+        await waitForCondition(() => Boolean(findPaymentConfirmModalElements()), 3500, 45);
       }
 
       const modal = findPaymentConfirmModalElements();
       if (!modal) {
         locallyAttemptedFollowUpKeys.set(claimKey, Date.now() - (FOLLOWUP_COOLDOWN_MS - RETRY_SHORT_COOLDOWN_MS));
+        void sendBg({ type: "RELEASE_BIGO_FOLLOWUP_LOCK", portalOrderKey: claimKey });
         void callApi("/api/bigo/auto-followup/log", "POST", {
           actionType,
           bigoId: card.bigoId,
@@ -2805,27 +2799,23 @@
         Boolean(modal.checkbox.checked || modal.checkbox.classList?.contains("checked"));
       if (!isCheckedNow()) {
         modal.checkbox.click();
-        let okCheck = await waitForCondition(() => shouldYield() || isCheckedNow(), 600, 40);
-        if (!okCheck && !shouldYield()) {
+        let okCheck = await waitForCondition(() => isCheckedNow(), 600, 40);
+        if (!okCheck) {
           // Try clicking the circle/label directly (never center of checkboxWrapper which hits the policy link!)
           const safeTarget =
             modal.dialog.querySelector('label[for="checkbox"]') ||
             modal.checkbox.closest("label") ||
             modal.checkbox;
           dispatchRealClick(safeTarget);
-          okCheck = await waitForCondition(() => shouldYield() || isCheckedNow(), 600, 40);
+          okCheck = await waitForCondition(() => isCheckedNow(), 600, 40);
         }
-        if (!okCheck && !shouldYield() && modal.checkbox.tagName === "INPUT") {
+        if (!okCheck && modal.checkbox.tagName === "INPUT") {
           // Native DOM fallback: toggle checked + fire Vue input/change events
           modal.checkbox.checked = true;
           modal.checkbox.dispatchEvent(new Event("input", { bubbles: true }));
           modal.checkbox.dispatchEvent(new Event("change", { bubbles: true }));
-          await waitForCondition(() => shouldYield() || isCheckedNow(), 500, 40);
+          await waitForCondition(() => isCheckedNow(), 500, 40);
         }
-      }
-      if (shouldYield()) {
-        abortedBeforeConfirm = true;
-        return { status: "aborted" };
       }
       if (!isCheckedNow()) {
         await closeFollowUpConfirmModalIfOpen({ allowReloadFallback: false });
@@ -2845,24 +2835,18 @@
         return { status: "failed" };
       }
 
-      if (!(await sleepInterruptible(60, shouldYield))) {
-        abortedBeforeConfirm = true;
-        return { status: "aborted" };
-      }
+      await sleep(50);
 
       dispatchRealClick(modal.confirmBtn);
       confirmClicked = true;
 
-      // Wait cleanly for confirmation modal to close (API request sent!)
+      // Wait cleanly for confirmation modal to close (API request sent!) before navigating back
       const modalClosed = await waitForCondition(
-        () =>
-          !findPaymentConfirmModalElements() ||
-          !isOnWithdrawOrderDetailRoute() ||
-          shouldYield(),
-        4500,
+        () => !findPaymentConfirmModalElements() || !isOnWithdrawOrderDetailRoute(),
+        3500,
         55
       );
-      await sleepInterruptible(160, shouldYield);
+      await sleepInterruptible(140, shouldYield);
 
       // Return to #/withdrawOrderList FIRST so we can verify status flip & capture the freshly-flipped card!
       await returnToWithdrawOrderList(shouldYield).catch(() => undefined);
