@@ -9,7 +9,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.31";
+  const SCRIPT_VERSION = "2.8.32";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -95,7 +95,10 @@
   let activeRechargeFilter = "all";
   let activeConfirmFilter = "all";
   let lastQuickFilterCheckAtMs = 0;
-  const UNCONFIRMED_SWEEP_INTERVAL_MS = 150_000; // 2.5 minutes full-system sweep (current + previous month)
+  const UNCONFIRMED_SWEEP_INTERVAL_MS = 150_000; // 2.5 minutes full-system sweep of current month
+  const PREV_MONTH_SWEEP_INTERVAL_MS = 6 * 60 * 60_000; // 6 hours between previous-month background sweeps (persisted across F5)
+  const PREV_MONTH_SWEEP_STORAGE_KEY = "zalokc_bigo_last_prev_month_sweep_v1";
+  let lastPrevMonthSweepMem = { ts: 0, monthKey: "" };
   const IDLE_AFTER_BILL_MS = 15_000; // 15s idle after last withdrawal bill before full sweep
   const STALE_BEFORE_UNCONF_SWEEP_MS = 90_000; // 90s before clean F5 on full sweep
   const IDLE_BEFORE_FOLLOWUP_MS = 3_000; // 3s idle before immediate Tầng 2 confirmations
@@ -3098,6 +3101,53 @@
     }
   }
 
+  function getPrevMonthSweepKey(nowDate = new Date()) {
+    const prev = getPreviousCalendarMonth(nowDate);
+    return `${prev.year}-${pad2(prev.month)}`;
+  }
+
+  function getLastPrevMonthSweepState() {
+    let stored = null;
+    try {
+      const raw = window.localStorage.getItem(PREV_MONTH_SWEEP_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Number.isFinite(Number(parsed.ts)) && Number(parsed.ts) > 0) {
+          stored = {
+            ts: Number(parsed.ts),
+            monthKey: String(parsed.monthKey || ""),
+          };
+        }
+      }
+    } catch {
+      // ignore storage quota/privacy errors
+    }
+    if (stored && stored.ts >= lastPrevMonthSweepMem.ts) {
+      return stored;
+    }
+    return lastPrevMonthSweepMem;
+  }
+
+  function markPrevMonthSweepDone(monthKey, tsMs = Date.now()) {
+    const state = { ts: tsMs, monthKey: String(monthKey || getPrevMonthSweepKey()) };
+    lastPrevMonthSweepMem = state;
+    try {
+      window.localStorage.setItem(PREV_MONTH_SWEEP_STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // ignore storage quota/privacy errors
+    }
+  }
+
+  function isPrevMonthSweepDue(nowMs = Date.now()) {
+    const targetKey = getPrevMonthSweepKey(new Date(nowMs));
+    const state = getLastPrevMonthSweepState();
+    // Sweep immediately on first run OR right after midnight month rollover (e.g. Dec 31 -> Jan 1)
+    if (!state.ts || state.monthKey !== targetKey) return true;
+    // Guard against clock rollback/skew
+    if (state.ts > nowMs + 60_000) return true;
+    return nowMs - state.ts >= PREV_MONTH_SWEEP_INTERVAL_MS;
+  }
+
   async function runUnconfirmedBackgroundSweep({
     forced = false,
     skipReload = false,
@@ -3358,9 +3408,11 @@
         cutoffMs,
         fastSmallList: false,
       });
-      if (scrollRes.aborted || shouldYield()) return { scanned: scrollRes.cards.length, aborted: true };
+      if (scrollRes.aborted || shouldYield()) {
+        return { scanned: scrollRes.cards.length, completed: false, aborted: true };
+      }
       const cards = scrollRes.cards;
-      if (cards.length === 0) return { scanned: 0 };
+      if (cards.length === 0) return { scanned: 0, completed: true, aborted: false };
 
       const unconfirmed = [];
       const completedKeys = [];
@@ -3397,7 +3449,9 @@
         newestScannedTime,
         oldestScannedTime,
       });
-      if (!syncRes.ok || shouldYield()) return { scanned: cards.length, aborted: shouldYield() };
+      if (!syncRes.ok || shouldYield()) {
+        return { scanned: cards.length, completed: false, aborted: shouldYield() };
+      }
 
       const dueKeys = Array.isArray(syncRes.data?.dueKeys) ? syncRes.data.dueKeys : [];
       const capturedCount = await captureAndDispatchDueCards(dueKeys);
@@ -3468,7 +3522,12 @@
         }
       }
 
-      return { scanned: cards.length, dueCount: capturedCount };
+      return {
+        scanned: cards.length,
+        dueCount: capturedCount,
+        completed: !shouldYield(),
+        aborted: shouldYield(),
+      };
     };
 
     /**
@@ -3481,7 +3540,7 @@
       targetMonth,
       checkOfficialReview = false,
     }) => {
-      if (shouldYield()) return { aborted: true };
+      if (shouldYield()) return { completed: false, aborted: true };
       const mRange = getCalendarMonthRange(targetYear, targetMonth);
       const monthStartStr = `${mRange.year}-${pad2(mRange.month)}-01 00:00:00`;
       const monthEndStr = `${mRange.year}-${pad2(mRange.month)}-${pad2(mRange.endDay)} 23:59:59`;
@@ -3489,7 +3548,7 @@
 
       if (!isPortalOnMonth(targetYear, targetMonth)) {
         const okM = await switchPortalToMonth(targetYear, targetMonth, shouldYield);
-        if (!okM || shouldYield()) return { aborted: shouldYield() };
+        if (!okM || shouldYield()) return { completed: false, aborted: shouldYield() };
       }
 
       if (getPortalFilterTriggers().length < 2) {
@@ -3545,7 +3604,7 @@
         newestScannedTime: monthEndStr,
         oldestScannedTime: monthStartStr,
       });
-      if (!syncRes.ok || shouldYield()) return { aborted: shouldYield() };
+      if (!syncRes.ok || shouldYield()) return { completed: false, aborted: shouldYield() };
 
       const dueKeys = Array.isArray(syncRes.data?.dueKeys) ? syncRes.data.dueKeys : [];
       if (dueKeys.length > 0 && !shouldYield()) {
@@ -3625,7 +3684,7 @@
         }
       }
 
-      return { aborted: shouldYield() };
+      return { completed: !shouldYield(), aborted: shouldYield() };
     };
 
     try {
@@ -3650,15 +3709,19 @@
       });
       if (curRes?.aborted || shouldYield()) return;
 
-      // 2. Native-filtered full sweep of PREVIOUS calendar month (e.g. ENTIRE November!)
+      // 2. Native-filtered full sweep of PREVIOUS calendar month (once every 6h or manual forced scan)
       if (includePrevMonth && !shouldYield()) {
         if (!(await ensureForegroundIfHidden())) return;
         const prevMonth = getPreviousCalendarMonth();
-        await scanMonthWithNativeFilters({
+        const prevMonthKey = `${prevMonth.year}-${pad2(prevMonth.month)}`;
+        const prevRes = await scanMonthWithNativeFilters({
           targetYear: prevMonth.year,
           targetMonth: prevMonth.month,
           checkOfficialReview: false,
         });
+        if (prevRes?.completed && !prevRes?.aborted && !shouldYield()) {
+          markPrevMonthSweepDone(prevMonthKey);
+        }
       }
 
       if (!shouldYield()) {
@@ -3773,8 +3836,7 @@
       }
       const autoFollowUpEnabled = hint?.autoFollowUpOfficialReview !== false;
       const autoConfirmUnpaidEnabled = hint?.autoConfirmUnpaidOrder !== false;
-      // Always include previous month in every 5-minute native-filtered sweep (fast ~5s via Bigo server filters!)
-      const includePrevMonth = true;
+      const prevMonthDueNow = isPrevMonthSweepDue();
 
       // Watchdog: NEVER leave the bigo.tv tab stranded on a detail page (#/withdrawOrderListDetail/...)!
       //  - If already confirmed ("Đã nhận đơn đặt"), return IMMEDIATELY to #/withdrawOrderList to welcome new bills.
@@ -3817,10 +3879,11 @@
 
       const postReload = await sendBg({ type: "CONSUME_BIGO_UNCONF_RELOAD" });
       if (postReload?.ok && postReload.pending) {
+        const postReloadForced = Boolean(postReload.forced);
         void runUnconfirmedBackgroundSweep({
           forced: true,
           skipReload: true,
-          includePrevMonth,
+          includePrevMonth: postReloadForced || prevMonthDueNow,
           autoFollowUpEnabled,
           autoConfirmUnpaidEnabled,
         });
@@ -3862,7 +3925,7 @@
         }
       }
 
-      // Priority 3: Periodic 5-min F5 + full-system sweep across current + previous month
+      // Priority 3: Periodic 2.5-min F5 + full-system sweep of current month (+ previous month once every 6 hours or manual scan)
       // (confirms "Chưa thanh toán" / "Không nhận đơn đặt", notifies "Hóa đơn chưa được xác nhận" 3x/day every 2h;
       //  strictly yields <50ms to any incoming/continuous withdrawal bills!)
       const forceNow = Boolean(hint?.hasForceRequests || hint?.manualScanRequested);
@@ -3875,7 +3938,7 @@
         void runUnconfirmedBackgroundSweep({
           forced: forceNow,
           skipReload: false,
-          includePrevMonth,
+          includePrevMonth: forceNow || prevMonthDueNow,
           autoFollowUpEnabled,
           autoConfirmUnpaidEnabled,
         });
