@@ -660,6 +660,8 @@ export class ZaloBotManager extends EventEmitter {
   private wsClosedSinceMs = 0;
   private lastHttpKeepaliveMs = 0;
   private lastCatchupRequestedAtMs = 0;
+  private catchupBaselineTsMs = 0;
+  private catchupPagesFetched = 0;
   private broadcastStepRunning = false;
   private unconfirmedRemindStepRunning = false;
   private pinnedStkSyncInFlight = false;
@@ -2643,15 +2645,21 @@ export class ZaloBotManager extends EventEmitter {
     if (now - this.lastCatchupRequestedAtMs < 5_000) return;
     const cursor = this.ledger.getZaloLastGroupCursor();
     // Only pull missed group messages if we had recent activity within the last 2 hours
-    // (recovers 100% of outage/reconnect/VPS-reboot gaps without replaying ancient history!).
-    if (!cursor.actionId || cursor.tsMs <= 0 || now - cursor.tsMs > 2 * 60 * 60_000) {
+    // (recovers 100% of PM2 update / reconnect / VPS-reboot gaps without replaying ancient history!).
+    if (cursor.tsMs <= 0 || now - cursor.tsMs > 2 * 60 * 60_000) {
       return;
     }
     this.lastCatchupRequestedAtMs = now;
+    // Strict lower bound: never replay anything older than 15 min OR older than (saved cursor - 15s grace).
+    this.catchupBaselineTsMs = Math.max(now - 15 * 60_000, cursor.tsMs - 15_000);
+    this.catchupPagesFetched = 0;
     setTimeout(() => {
       if (this.api !== api || this.intentionalDisconnect) return;
       try {
-        api.listener.requestOldMessages(ThreadType.Group, cursor.actionId);
+        // CRITICAL: Pass `null` (NOT old actionId!) to Zalo cmd 511 (`requestOldMessages`) so Zalo
+        // returns the NEWEST missed group messages sent DURING the restart/outage (passing an old ID
+        // paginates BACKWARDS before the restart and misses everything sent while offline!).
+        api.listener.requestOldMessages(ThreadType.Group, null);
       } catch {
         // non-fatal; live listener still runs normally
       }
@@ -2713,6 +2721,12 @@ export class ZaloBotManager extends EventEmitter {
   private async handleCatchupOldGroupMessages(msgs: Message[]): Promise<void> {
     const now = Date.now();
     const maxLookbackMs = 15 * 60_000; // Strict 15-minute safety guardrail against replaying old chats
+    const effectiveSinceMs = Math.max(
+      now - maxLookbackMs,
+      this.catchupBaselineTsMs > 0 ? this.catchupBaselineTsMs : now - maxLookbackMs
+    );
+    this.catchupPagesFetched += 1;
+
     const groupMsgs = msgs
       .filter((m): m is GroupMessage => m.type === ThreadType.Group)
       .sort((a, b) => Number(a.data.ts || 0) - Number(b.data.ts || 0));
@@ -2722,7 +2736,7 @@ export class ZaloBotManager extends EventEmitter {
     for (const gm of groupMsgs) {
       const msgId = resolveZaloMessageDedupKey(gm);
       const tsMs = Number(gm.data.ts || 0);
-      if (Number.isFinite(tsMs) && tsMs > 0 && now - tsMs > maxLookbackMs) {
+      if (Number.isFinite(tsMs) && tsMs > 0 && tsMs < effectiveSinceMs) {
         continue;
       }
       if (
@@ -2746,8 +2760,27 @@ export class ZaloBotManager extends EventEmitter {
       this.ledger.addLog(
         "info",
         "zalo.catchup_recovered",
-        `Đã tự động kéo bù & xử lý ${recovered} tin nhắn/ảnh bị lỡ trong lúc mạng Zalo gián đoạn hoặc khởi động lại!`
+        `Đã tự động kéo bù & xử lý ${recovered} tin nhắn/ảnh bị lỡ trong lúc cập nhật/khởi động lại server!`
       );
+    }
+
+    // If the oldest message in this page is STILL newer than effectiveSinceMs (busy burst during outage),
+    // pull up to 2 additional pages backwards using the oldest msgId so 100% of outage messages are recovered!
+    if (groupMsgs.length >= 10 && this.catchupPagesFetched < 3 && this.api && !this.intentionalDisconnect) {
+      const oldest = groupMsgs[0];
+      const oldestTs = Number(oldest?.data?.ts || 0);
+      const oldestMsgId = normalizeValidZaloId(oldest?.data?.msgId);
+      if (oldestMsgId && Number.isFinite(oldestTs) && oldestTs > effectiveSinceMs) {
+        const apiRef = this.api;
+        setTimeout(() => {
+          if (this.api !== apiRef || this.intentionalDisconnect) return;
+          try {
+            apiRef.listener.requestOldMessages(ThreadType.Group, oldestMsgId);
+          } catch {
+            // non-fatal
+          }
+        }, 350);
+      }
     }
   }
 

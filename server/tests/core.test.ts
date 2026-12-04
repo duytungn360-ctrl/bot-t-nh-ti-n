@@ -7076,3 +7076,133 @@ test("Multi-photo burst (5-7 photos at once): album dedup, multi-item extraction
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test("PM2 restart catchup: requestOldMessages passes lastId=null to fetch newest missed bills and skips pre-restart history", async () => {
+  const db = new AppDatabase(":memory:");
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zalokc-catchup-"));
+  const tempUploads = path.join(tempRoot, "uploads");
+  fs.mkdirSync(tempUploads, { recursive: true });
+  try {
+    const config = new ConfigService(db);
+    const ledger = new LedgerService(db);
+    const bigo = new BigoService(db, ledger, config);
+    const parser = new GeminiBillParser(config);
+    const processor = new MessageProcessor(ledger, config, parser, tempUploads, undefined, bigo);
+    const sessionPath = path.join(tempRoot, "zalo-session.json");
+    const bot = new ZaloBotManager(sessionPath, ledger, config, processor, bigo);
+
+    const tomGroup = ledger.upsertGroup({
+      zaloGroupId: "z-ctv-tom-478",
+      name: "CTV TOM 478 -Tik 283",
+      isActive: true,
+      kcRate: 478,
+    });
+
+    // Simulate last saved cursor right before PM2 restarted (30 seconds ago)
+    const now = Date.now();
+    ledger.saveZaloLastGroupCursor("act-before-restart", now - 30_000);
+
+    // Verify scheduleMissedMessagesCatchup calls requestOldMessages(ThreadType.Group, null) (NOT old actionId!)
+    const requestedCalls: Array<{ type: number; lastId: string | null }> = [];
+    const fakeApi = {
+      listener: {
+        requestOldMessages: (type: number, lastId: string | null) => {
+          requestedCalls.push({ type, lastId });
+        },
+      },
+    };
+    (bot as unknown as { api: unknown }).api = fakeApi;
+    (bot as unknown as { scheduleMissedMessagesCatchup: (api: unknown) => void }).scheduleMissedMessagesCatchup(
+      fakeApi
+    );
+    await new Promise((r) => setTimeout(r, 750));
+    assert.equal(requestedCalls.length, 1);
+    assert.equal(requestedCalls[0].type, 1); // ThreadType.Group
+    assert.equal(requestedCalls[0].lastId, null); // MUST be null to pull NEWEST missed messages!
+
+    // Now simulate old_messages response containing:
+    //  1) An ancient message from 3 minutes before restart -> MUST be skipped!
+    //  2) The brand-new LiveHouseVN ($220) bean withdrawal sent DURING the restart -> MUST be recovered & queued!
+    (bot as unknown as { downloadImage: (u: string | string[]) => Promise<{ buffer: Buffer; ext: string } | null> }).downloadImage =
+      async (u) => {
+        const url = Array.isArray(u) ? u[0] : u;
+        return { buffer: Buffer.from(`img-${url}`), ext: ".jpg" };
+      };
+    (processor as unknown as {
+      preParseImageForGroup: (
+        g: typeof tomGroup,
+        buf: Buffer
+      ) => Promise<{ imageHash: string; skippedDuplicate: boolean; parsedAI?: ParsedBillAI }>;
+    }).preParseImageForGroup = async (_g, buf) => ({
+      imageHash: `hash-${buf.toString("utf8")}`,
+      skippedDuplicate: false,
+      parsedAI: {
+        documentType: "bigo_bean_withdraw",
+        isTransferBill: false,
+        transferStatus: "unknown",
+        amount: null,
+        currency: "USD",
+        bankName: "MB Bank",
+        senderName: null,
+        senderAccount: null,
+        receiverName: "Dang Truong Vu",
+        receiverAccount: "982982",
+        receiverBank: "MB Bank",
+        transactionCode: null,
+        transferTime: "2026-12-04 21:46:21",
+        memo: null,
+        bigoId: "LiveHouseVN",
+        beansAmount: 46200,
+        usdAmount: 220,
+        bigoResellerName: "HỒ LY",
+        bigoOrderStatus: "under_review",
+        confidence: 0.99,
+        reasoning: "Valid Bigo bean withdraw receipt",
+      },
+    });
+    (bot as unknown as { enqueueGroupReply: () => Promise<void> }).enqueueGroupReply = async () => {};
+
+    await (bot as unknown as { handleCatchupOldGroupMessages: (msgs: unknown[]) => Promise<void> }).handleCatchupOldGroupMessages(
+      [
+        {
+          type: 1,
+          threadId: tomGroup.zaloGroupId,
+          isSelf: false,
+          data: {
+            msgId: "old-pre-restart-msg",
+            ts: String(now - 3 * 60_000),
+            uidFrom: "u-tom",
+            dName: "Dang Truong Vu Tomsalad",
+            msgType: "chat.photo",
+            content: { href: "https://f64-zpg-r.zdn.vn/old-before-restart.jpg" },
+          },
+        },
+        {
+          type: 1,
+          threadId: tomGroup.zaloGroupId,
+          isSelf: false,
+          data: {
+            msgId: "missed-during-restart-msg",
+            actionId: "act-during-restart",
+            ts: String(now - 10_000),
+            uidFrom: "u-tom",
+            dName: "Dang Truong Vu Tomsalad",
+            msgType: "chat.photo",
+            content: { href: "https://f64-zpg-r.zdn.vn/livehousevn-220.jpg" },
+          },
+        },
+      ]
+    );
+
+    const verifying = bigo.listOrders({ groupId: tomGroup.id, status: ["verifying"] });
+    assert.equal(verifying.length, 1);
+    assert.equal(verifying[0].bigoId, "LiveHouseVN");
+    assert.equal(verifying[0].usdAmount, 220);
+    assert.equal(verifying[0].beansAmount, 46200);
+    assert.equal(ledger.hasZaloMessageBeenProcessed("missed-during-restart-msg"), true);
+    assert.equal(ledger.hasZaloMessageBeenProcessed("old-pre-restart-msg"), false);
+  } finally {
+    db.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
