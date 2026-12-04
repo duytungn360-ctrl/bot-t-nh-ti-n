@@ -186,7 +186,32 @@ export class BigoService {
     private readonly database: AppDatabase,
     private readonly ledger: LedgerService,
     private readonly config: ConfigService
-  ) {}
+  ) {
+    this.pruneUnactionableForceReminders();
+  }
+
+  private pruneUnactionableForceReminders(nowMs = Date.now()): void {
+    try {
+      const staleCutoffIso = new Date(nowMs - 15 * 60_000).toISOString();
+      this.db
+        .prepare(
+          `UPDATE bigo_unconfirmed_reminders
+           SET force_remind_requested_at = NULL
+           WHERE force_remind_requested_at IS NOT NULL
+             AND (
+               status != 'tracking'
+               OR group_id IS NULL
+               OR TRIM(group_id) = ''
+               OR zalo_group_id IS NULL
+               OR TRIM(zalo_group_id) = ''
+               OR force_remind_requested_at < ?
+             )`
+        )
+        .run(staleCutoffIso);
+    } catch {
+      // ignore if table hasn't been migrated in minimal test harnesses
+    }
+  }
 
   private get db() {
     return this.database.db;
@@ -1897,6 +1922,7 @@ export class BigoService {
     claimedFollowUpKeys: string[];
     withinQuietHours: boolean;
     hasForceRequests: boolean;
+    hasPrevMonthForceRequests: boolean;
     manualScanRequested: boolean;
     hasPrevMonthPending: boolean;
     lastSyncAt: string | null;
@@ -1904,16 +1930,37 @@ export class BigoService {
     lastAutoPayConfirmAt: string | null;
     pendingQueueCount: number;
   } {
+    this.pruneUnactionableForceReminders(nowDate.getTime());
     const cfg = this.config.getBigoUnconfirmedReminderConfig();
-    const forceRow = this.db
+    const curMonthPrefix = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, "0")}`;
+    const activeForceRows = this.db
       .prepare(
-        "SELECT COUNT(*) AS cnt FROM bigo_unconfirmed_reminders WHERE status = 'tracking' AND force_remind_requested_at IS NOT NULL"
+        `SELECT r.order_time
+         FROM bigo_unconfirmed_reminders r
+         INNER JOIN groups g ON g.id = r.group_id AND g.is_active = 1
+         WHERE r.status = 'tracking'
+           AND r.force_remind_requested_at IS NOT NULL
+           AND r.group_id IS NOT NULL
+           AND TRIM(r.group_id) != ''
+           AND r.zalo_group_id IS NOT NULL
+           AND TRIM(r.zalo_group_id) != ''
+           AND NOT EXISTS (
+             SELECT 1 FROM bigo_unconfirmed_queue q
+             WHERE q.status = 'pending' AND q.group_id = r.group_id
+           )`
       )
-      .get() as { cnt: number };
+      .all() as Array<{ order_time: string | null }>;
+    const hasForceRequests = activeForceRows.length > 0;
+    const hasPrevMonthForceRequests = activeForceRows.some((row) => {
+      const normalized = String(row.order_time || "")
+        .trim()
+        .replace(/[./]/g, "-")
+        .slice(0, 7);
+      return /^\d{4}-\d{2}$/.test(normalized) && normalized < curMonthPrefix;
+    });
     const queueRow = this.db
       .prepare("SELECT COUNT(*) AS cnt FROM bigo_unconfirmed_queue WHERE status = 'pending'")
       .get() as { cnt: number };
-    const curMonthPrefix = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, "0")}`;
     const prevPendingRow = this.db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM bigo_unconfirmed_reminders
@@ -1933,7 +1980,8 @@ export class BigoService {
       autoFollowUpSince: cfg.autoFollowUpSince,
       claimedFollowUpKeys: this.listClaimedFollowUpKeys(45),
       withinQuietHours: isWithinQuietHours(nowDate, cfg),
-      hasForceRequests: Number(forceRow?.cnt ?? 0) > 0,
+      hasForceRequests,
+      hasPrevMonthForceRequests,
       manualScanRequested,
       hasPrevMonthPending: nowDate.getDate() <= 15 || Number(prevPendingRow?.cnt ?? 0) > 0,
       lastSyncAt:
@@ -2039,7 +2087,6 @@ export class BigoService {
          WHERE portal_order_key = ?`
       )
       .run(now, now, key);
-    this.manualUnconfirmedScanRequestedAtMs = Date.now();
     const updated = this.db
       .prepare("SELECT * FROM bigo_unconfirmed_reminders WHERE portal_order_key = ? LIMIT 1")
       .get(key) as Record<string, unknown>;
@@ -2710,6 +2757,7 @@ export class BigoService {
         matchedGroup?.name ?? (existing.group_name ? String(existing.group_name) : null);
       const nextOrderId =
         matchedOrder?.id ?? (existing.bigo_order_id ? String(existing.bigo_order_id) : null);
+      const canForceNow = Boolean(nextGroupId && nextZaloGroupId);
       this.db
         .prepare(
           `UPDATE bigo_unconfirmed_reminders
@@ -2733,12 +2781,13 @@ export class BigoService {
           beansAmount,
           beansAmount,
           params.avatarUrl?.trim() || null,
-          nowIso,
+          canForceNow ? nowIso : null,
           nowIso,
           nowIso,
           portalOrderKey
         );
     } else {
+      const canForceNow = Boolean(matchedGroup?.id && matchedGroup?.zaloGroupId);
       this.db
         .prepare(
           `INSERT INTO bigo_unconfirmed_reminders (
@@ -2762,7 +2811,7 @@ export class BigoService {
           params.avatarUrl?.trim() || null,
           nowIso,
           nowIso,
-          nowIso,
+          canForceNow ? nowIso : null,
           nowIso
         );
     }
@@ -2772,6 +2821,10 @@ export class BigoService {
       .get(portalOrderKey) as Record<string, unknown> | undefined;
     const finalGroupId = updatedRow?.group_id ? String(updatedRow.group_id) : null;
     if (!finalGroupId) {
+      // Never leave force_remind_requested_at set on unmapped rows — otherwise hasForceRequests stays true forever!
+      this.db
+        .prepare("UPDATE bigo_unconfirmed_reminders SET force_remind_requested_at = NULL WHERE portal_order_key = ?")
+        .run(portalOrderKey);
       this.ledger.addLog(
         "warn",
         "bigo.immediate_remind_skipped",
@@ -2807,6 +2860,12 @@ export class BigoService {
         },
       ],
     });
+    if (disp.queuedGroupsCount === 0) {
+      // Ensure force flag never stays stuck if dispatch skipped/deduped this order
+      this.db
+        .prepare("UPDATE bigo_unconfirmed_reminders SET force_remind_requested_at = NULL WHERE portal_order_key = ?")
+        .run(portalOrderKey);
+    }
     return {
       queued: disp.queuedGroupsCount > 0,
       portalOrderKey,

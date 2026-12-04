@@ -853,6 +853,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "MARK_BIGO_UNCONF_RELOAD") {
     const tabId = sender?.tab?.id;
     const forced = Boolean(message.forced);
+    const includePrevMonth = Boolean(message.includePrevMonth);
     const now = Date.now();
     if (!tabId) {
       sendResponse({ ok: false, allowed: false });
@@ -865,7 +866,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
     }
     lastBigoUnconfReloadAtMs.set(tabId, now);
-    bigoPendingUnconfReload.set(tabId, { expiresAtMs: now + 90_000, forced });
+    bigoPendingUnconfReload.set(tabId, { expiresAtMs: now + 90_000, forced, includePrevMonth });
     // Clear dispatched IDs right before reload so any withdrawal bill arriving mid-reload resumes immediately!
     dispatchedBigoOrderIds.clear();
     sendResponse({ ok: true, allowed: true });
@@ -877,9 +878,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const entry = tabId ? bigoPendingUnconfReload.get(tabId) : null;
     if (tabId) bigoPendingUnconfReload.delete(tabId);
     if (entry && Date.now() < entry.expiresAtMs) {
-      sendResponse({ ok: true, pending: true, forced: entry.forced });
+      sendResponse({
+        ok: true,
+        pending: true,
+        forced: Boolean(entry.forced),
+        includePrevMonth: Boolean(entry.includePrevMonth),
+      });
     } else {
-      sendResponse({ ok: true, pending: false, forced: false });
+      sendResponse({ ok: true, pending: false, forced: false, includePrevMonth: false });
     }
     return false;
   }

@@ -7206,3 +7206,100 @@ test("PM2 restart catchup: requestOldMessages passes lastId=null to fetch newest
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test("unmapped auto-confirmed orders never poison hasForceRequests and current-month force never triggers previous-month sweep", async () => {
+  const tempUploads = fs.mkdtempSync(path.join(os.tmpdir(), "zalokc-force-hint-"));
+  const db = new AppDatabase(":memory:");
+  const config = new ConfigService(db);
+  const ledger = new LedgerService(db);
+  const bigo = new BigoService(db, ledger, config);
+
+  try {
+    const nowDate = new Date();
+    const curYear = nowDate.getFullYear();
+    const curMonth = nowDate.getMonth() + 1;
+    const prevYear = curMonth === 1 ? curYear - 1 : curYear;
+    const prevMonth = curMonth === 1 ? 12 : curMonth - 1;
+    const curPrefix = `${curYear}-${String(curMonth).padStart(2, "0")}`;
+    const prevPrefix = `${prevYear}-${String(prevMonth).padStart(2, "0")}`;
+    const curOrderTime = `${curPrefix}-04 10:00:00`;
+    const prevOrderTime = `${prevPrefix}-28 18:00:00`;
+
+    const activeGroup = ledger.upsertGroup({
+      zaloGroupId: "grp-force-test",
+      name: "CTV Force Test",
+      isActive: true,
+    });
+
+    // 1. Auto-confirming an order whose idol has NO Zalo group yet must NEVER poison hasForceRequests!
+    const unmappedRes = await bigo.enqueueImmediateUnconfirmedAfterPaymentConfirm({
+      uploadsDir: tempUploads,
+      bigoId: "NoZaloIdol99",
+      usdAmount: 50,
+      beansAmount: 10500,
+      orderTime: curOrderTime,
+      portalOrderKey: `nozaloidol99|50.00|${curOrderTime}`,
+    });
+    assert.equal(unmappedRes.queued, false);
+    assert.equal(unmappedRes.reason, "awaiting_zalo_bill");
+
+    const hintAfterUnmapped = bigo.getUnconfirmedScanHint(nowDate);
+    assert.equal(hintAfterUnmapped.hasForceRequests, false);
+    assert.equal(hintAfterUnmapped.hasPrevMonthForceRequests, false);
+
+    // 2. Legacy poisoned row (group_id IS NULL + force_remind_requested_at IS NOT NULL) auto-heals!
+    db.db
+      .prepare(
+        `UPDATE bigo_unconfirmed_reminders SET force_remind_requested_at = ? WHERE portal_order_key = ?`
+      )
+      .run(nowDate.toISOString(), `nozaloidol99|50.00|${curOrderTime}`);
+    const hintAfterHeal = bigo.getUnconfirmedScanHint(nowDate);
+    assert.equal(hintAfterHeal.hasForceRequests, false);
+    assert.equal(hintAfterHeal.hasPrevMonthForceRequests, false);
+
+    // 3. Clicking "Nhắc ngay" on a CURRENT-month order sets hasForceRequests=true,
+    //    but hasPrevMonthForceRequests=false and manualScanRequested=false (never flips to previous month!)
+    const curKey = `curmonthidol|100.00|${curOrderTime}`;
+    db.db
+      .prepare(
+        `INSERT INTO bigo_unconfirmed_reminders (
+          portal_order_key, group_id, zalo_group_id, group_name, bigo_id,
+          beans_amount, usd_amount, order_time, portal_status, status,
+          first_seen_at, last_seen_at, reminder_count, updated_at
+        ) VALUES (?, ?, ?, ?, 'CurMonthIdol', 21000, 100, ?, 'Hóa đơn chưa được xác nhận', 'tracking', ?, ?, 0, ?)`
+      )
+      .run(curKey, activeGroup.id, activeGroup.zaloGroupId, activeGroup.name, curOrderTime, nowDate.toISOString(), nowDate.toISOString(), nowDate.toISOString());
+
+    bigo.requestImmediateReminder(curKey);
+    const hintCurForce = bigo.getUnconfirmedScanHint(nowDate);
+    assert.equal(hintCurForce.hasForceRequests, true);
+    assert.equal(hintCurForce.hasPrevMonthForceRequests, false);
+    assert.equal(hintCurForce.manualScanRequested, false);
+
+    // 4. Clicking "Nhắc ngay" on a PREVIOUS-month order sets hasPrevMonthForceRequests=true!
+    const prevKey = `prevmonthidol|75.00|${prevOrderTime}`;
+    db.db
+      .prepare(
+        `INSERT INTO bigo_unconfirmed_reminders (
+          portal_order_key, group_id, zalo_group_id, group_name, bigo_id,
+          beans_amount, usd_amount, order_time, portal_status, status,
+          first_seen_at, last_seen_at, reminder_count, updated_at
+        ) VALUES (?, ?, ?, ?, 'PrevMonthIdol', 15750, 75, ?, 'Hóa đơn chưa được xác nhận', 'tracking', ?, ?, 0, ?)`
+      )
+      .run(prevKey, activeGroup.id, activeGroup.zaloGroupId, activeGroup.name, prevOrderTime, nowDate.toISOString(), nowDate.toISOString(), nowDate.toISOString());
+
+    bigo.requestImmediateReminder(prevKey);
+    const hintPrevForce = bigo.getUnconfirmedScanHint(nowDate);
+    assert.equal(hintPrevForce.hasForceRequests, true);
+    assert.equal(hintPrevForce.hasPrevMonthForceRequests, true);
+
+    // 5. Force flags older than 15 minutes auto-expire so orphaned rows never loop forever!
+    const twentyMinsLater = new Date(Date.now() + 20 * 60_000);
+    const hintExpired = bigo.getUnconfirmedScanHint(twentyMinsLater);
+    assert.equal(hintExpired.hasForceRequests, false);
+    assert.equal(hintExpired.hasPrevMonthForceRequests, false);
+  } finally {
+    db.close();
+    fs.rmSync(tempUploads, { recursive: true, force: true });
+  }
+});
