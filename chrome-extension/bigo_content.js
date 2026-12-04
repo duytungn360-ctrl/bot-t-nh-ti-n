@@ -9,7 +9,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.33";
+  const SCRIPT_VERSION = "2.8.34";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -1938,7 +1938,7 @@
                         : undefined;
                       const hit = prevScan.hit;
                       const res = await callApiWithRetry(`/api/bigo/orders/${item.order.id}/verify-result`, "POST", {
-                        found: true,
+                        verified: true,
                         bigoId: hit.bigoId,
                         beansAmount: hit.beansAmount,
                         usdAmount: hit.usdAmount,

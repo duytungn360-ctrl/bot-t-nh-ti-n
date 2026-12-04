@@ -7303,3 +7303,83 @@ test("unmapped auto-confirmed orders never poison hasForceRequests and current-m
     fs.rmSync(tempUploads, { recursive: true, force: true });
   }
 });
+
+test("Bigo portal verification strictly enforces exact USD match on server before crediting ledger", () => {
+  const db = new AppDatabase(":memory:");
+  const config = new ConfigService(db);
+  const ledger = new LedgerService(db);
+  const bigo = new BigoService(db, ledger, config);
+
+  try {
+    const group = ledger.upsertGroup({
+      zaloGroupId: "grp-usd-guard",
+      name: "CTV USD Guard",
+      isActive: true,
+    });
+    ledger.updateGroup(group.id, { beanRate: 25000 });
+    const groupWithRate = ledger.getGroupById(group.id)!;
+
+    const mkOrder = (usd: number, suffix: string) =>
+      bigo.createOrderFromBill({
+        group: groupWithRate,
+        senderZaloId: "u-ctv",
+        senderName: "CTV",
+        parsedAI: {
+          documentType: "bigo_bean_withdraw",
+          isTransferBill: false,
+          transferStatus: "success",
+          amount: null,
+          currency: "USD",
+          bankName: "MB Bank",
+          senderName: null,
+          senderAccount: null,
+          receiverName: "Tester",
+          receiverAccount: "123456",
+          receiverBank: "MB Bank",
+          transactionCode: null,
+          transferTime: `2026-12-04 22:50:0${suffix}`,
+          memo: null,
+          bigoId: "StrictUsdIdol",
+          beansAmount: Math.round(usd * 210),
+          usdAmount: usd,
+          bigoResellerName: "HỒ LY",
+          bigoOrderStatus: "under_review",
+          confidence: 0.99,
+          reasoning: "Bigo receipt",
+        },
+        imagePath: null,
+        imageHash: `hash-strict-usd-${suffix}`,
+      });
+
+    // 1. Portal USD differs ($210 vs bill $220) -> MUST refuse credit & stay pending!
+    const mismatchOrder = mkOrder(220, "1");
+    const mismatchRes = bigo.submitVerificationResult(mismatchOrder.id, {
+      verified: true,
+      bigoId: "StrictUsdIdol",
+      usdAmount: 210,
+      beansAmount: 44100,
+      orderTime: "2026-12-04 22:50:01",
+      portalStatus: "Chưa thanh toán",
+    });
+    assert.equal(mismatchRes.order.status, "pending");
+    assert.equal(mismatchRes.entry, null);
+    assert.equal(ledger.getCurrentBalance(group.id), 0);
+    assert.ok(mismatchRes.order.rejectReason?.includes("không khớp với bill"));
+
+    // 2. Portal USD matches exact cent ($220.00 == $220.00) -> credits exact VND!
+    const exactOrder = mkOrder(220, "2");
+    const exactRes = bigo.submitVerificationResult(exactOrder.id, {
+      verified: true,
+      bigoId: "StrictUsdIdol",
+      usdAmount: 220,
+      beansAmount: 46200,
+      orderTime: "2026-12-04 22:50:02",
+      portalStatus: "Chưa thanh toán",
+    });
+    assert.equal(exactRes.order.status, "approved");
+    assert.ok(exactRes.entry);
+    assert.equal(ledger.getCurrentBalance(group.id), 220 * 25000);
+  } finally {
+    db.close();
+  }
+});

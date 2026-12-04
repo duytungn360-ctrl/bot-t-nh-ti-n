@@ -942,12 +942,22 @@ export class BigoService {
 
     const seenKeys = new Set<string>();
     const candidates: EvaluatedCandidate[] = [];
+    let skippedUsdMismatchCount = 0;
+    let firstMismatchPortalUsd: number | null = null;
     for (const raw of rawCards) {
       const cBigoId = (raw.bigoId?.trim() || order.bigoId).trim();
-      const cUsd =
-        typeof raw.usdAmount === "number" && raw.usdAmount > 0
-          ? Number(raw.usdAmount.toFixed(2))
-          : order.usdAmount;
+      const hasPortalUsd = typeof raw.usdAmount === "number" && Number.isFinite(raw.usdAmount) && raw.usdAmount > 0;
+      if (!hasPortalUsd) {
+        skippedUsdMismatchCount++;
+        continue;
+      }
+      const cUsd = Number(raw.usdAmount!.toFixed(2));
+      // Strict 2nd-layer server guard: NEVER credit unless portal USD matches bill USD to the exact cent (< $0.01)!
+      if (Math.abs(cUsd - order.usdAmount) >= 0.01) {
+        skippedUsdMismatchCount++;
+        if (firstMismatchPortalUsd === null) firstMismatchPortalUsd = cUsd;
+        continue;
+      }
       const cBeans =
         typeof raw.beansAmount === "number" && raw.beansAmount > 0
           ? Math.round(raw.beansAmount)
@@ -988,6 +998,21 @@ export class BigoService {
         cancelled: isPortalStatusCancelled(cPortalStatus),
         portalOrderKey: cKey,
         existingPaid,
+      });
+    }
+
+    if (candidates.length === 0) {
+      const mismatchMsg =
+        firstMismatchPortalUsd !== null
+          ? `Số USD trên web Bigo ($${formatUsdAmount(firstMismatchPortalUsd)}) không khớp với bill ($${formatUsdAmount(order.usdAmount)}) — không cộng tiền!`
+          : skippedUsdMismatchCount > 0
+            ? `Thiếu số USD đối chiếu hợp lệ trên web Bigo (bill $${formatUsdAmount(order.usdAmount)}) — không cộng tiền!`
+            : "Đơn không được ghi nhận ở hệ thống.";
+      return markUnverifiedPending({
+        isCancelled: false,
+        portalStatus: result.portalStatus,
+        portalNickname: result.portalNickname,
+        reason: mismatchMsg,
       });
     }
 
