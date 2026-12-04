@@ -9,7 +9,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.24";
+  const SCRIPT_VERSION = "2.8.28";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -92,11 +92,17 @@
   let officialReviewAbort = false;
   let detailRouteIdleSinceMs = 0;
   let portalFiltersDirty = false;
-  const UNCONFIRMED_SWEEP_INTERVAL_MS = 5 * 60_000;
-  const IDLE_AFTER_BILL_MS = 60_000;
-  const STALE_BEFORE_UNCONF_SWEEP_MS = 2 * 60_000;
-  const IDLE_BEFORE_FOLLOWUP_MS = 8_000;
+  let activeRechargeFilter = "all";
+  let activeConfirmFilter = "all";
+  let lastQuickFilterCheckAtMs = 0;
+  const UNCONFIRMED_SWEEP_INTERVAL_MS = 150_000; // 2.5 minutes full-system sweep (current + previous month)
+  const IDLE_AFTER_BILL_MS = 15_000; // 15s idle after last withdrawal bill before full sweep
+  const STALE_BEFORE_UNCONF_SWEEP_MS = 90_000; // 90s before clean F5 on full sweep
+  const IDLE_BEFORE_FOLLOWUP_MS = 3_000; // 3s idle before immediate Tầng 2 confirmations
+  const QUICK_FILTER_CHECK_INTERVAL_MS = 20_000; // Every 20s zero-F5 live Bigo filter check for Chưa thanh toán / Không nhận đơn đặt!
+  const IDLE_BEFORE_QUICK_FILTER_MS = 5_000; // 5s idle after withdrawal bill before 20s live filter check
   const FOLLOWUP_COOLDOWN_MS = 60 * 60_000;
+  const RETRY_SHORT_COOLDOWN_MS = 3 * 60_000; // Short 3-min retry if a confirm didn't flip status on Bigo
   const UNPAID_CONFIRM_MAX_AGE_MS = 45 * 24 * 60 * 60_000;
   const DEFAULT_AUTO_FOLLOWUP_SINCE = "2026-12-02 20:36:00";
   let serverAutoFollowUpSinceStr = DEFAULT_AUTO_FOLLOWUP_SINCE;
@@ -1141,14 +1147,14 @@
       const cur = parseWithdrawCards();
       const curSig = `${cur.length}|${cur[0]?.portalOrderKey || ""}|${cur[0]?.portalStatus || ""}`;
       return curSig !== beforeSig && !isBigoListLoading();
-    }, 3200, 80);
+    }, 1800, 60);
     if (!changed && !shouldAbort()) {
-      await sleep(350);
+      await sleep(140);
     }
     if (isBigoListLoading() && !shouldAbort()) {
-      await waitForCondition(() => !isBigoListLoading() || shouldAbort(), 3000, 80);
+      await waitForCondition(() => !isBigoListLoading() || shouldAbort(), 2500, 60);
     }
-    await sleep(180);
+    await sleep(80);
     scrollToPosition(0);
     return { ok: !shouldAbort(), changed: true };
   }
@@ -1162,34 +1168,52 @@
 
   async function applyPortalStatusFilters({ recharge = "all", confirm = "all" } = {}, shouldAbort = () => false) {
     if (shouldAbort()) return false;
-    // Always reset the opposing menu to "Toàn bộ" FIRST so both filters never intersect into 0 results!
+    // Only reset the opposing menu when it is actually non-"all" (skips redundant dropdown roundtrips!)
     if (recharge !== "all") {
-      const r2 = await selectPortalStatusFilter(1, MATCH_FILTER_ALL, { isAll: true }, shouldAbort);
-      if (!r2.ok) return false;
+      if (activeConfirmFilter !== "all") {
+        const r2 = await selectPortalStatusFilter(1, MATCH_FILTER_ALL, { isAll: true }, shouldAbort);
+        if (!r2.ok) return false;
+        activeConfirmFilter = "all";
+      }
       const matcher = recharge === "unaccepted" ? MATCH_FILTER_UNACCEPTED : MATCH_FILTER_UNPAID;
       const r1 = await selectPortalStatusFilter(0, matcher, { isAll: false }, shouldAbort);
+      if (r1.ok) {
+        activeRechargeFilter = recharge;
+        portalFiltersDirty = true;
+      }
       return Boolean(r1.ok);
     }
     if (confirm !== "all") {
-      const r1 = await selectPortalStatusFilter(0, MATCH_FILTER_ALL, { isAll: true }, shouldAbort);
-      if (!r1.ok) return false;
+      if (activeRechargeFilter !== "all") {
+        const r1 = await selectPortalStatusFilter(0, MATCH_FILTER_ALL, { isAll: true }, shouldAbort);
+        if (!r1.ok) return false;
+        activeRechargeFilter = "all";
+      }
       const r2 = await selectPortalStatusFilter(1, MATCH_FILTER_UNCONFIRMED, { isAll: false }, shouldAbort);
+      if (r2.ok) {
+        activeConfirmFilter = confirm;
+        portalFiltersDirty = true;
+      }
       return Boolean(r2.ok);
     }
-    // Reset BOTH menus back to "Toàn bộ"
-    const r1 = await selectPortalStatusFilter(0, MATCH_FILTER_ALL, { isAll: true }, shouldAbort);
-    if (!r1.ok) return false;
-    const r2 = await selectPortalStatusFilter(1, MATCH_FILTER_ALL, { isAll: true }, shouldAbort);
-    if (r2.ok) {
-      portalFiltersDirty = false;
-      return true;
+    // Reset only whichever menu(s) are currently dirty back to "Toàn bộ"
+    if (activeRechargeFilter !== "all" || portalFiltersDirty) {
+      const r1 = await selectPortalStatusFilter(0, MATCH_FILTER_ALL, { isAll: true }, shouldAbort);
+      if (!r1.ok) return false;
+      activeRechargeFilter = "all";
     }
-    return false;
+    if (activeConfirmFilter !== "all") {
+      const r2 = await selectPortalStatusFilter(1, MATCH_FILTER_ALL, { isAll: true }, shouldAbort);
+      if (!r2.ok) return false;
+      activeConfirmFilter = "all";
+    }
+    portalFiltersDirty = false;
+    return true;
   }
 
   async function resetPortalFiltersToAll(shouldAbort = () => false) {
     await closePortalFilterMenuIfOpen();
-    if (!portalFiltersDirty) return true;
+    if (!portalFiltersDirty && activeRechargeFilter === "all" && activeConfirmFilter === "all") return true;
     return applyPortalStatusFilters({ recharge: "all", confirm: "all" }, shouldAbort);
   }
 
@@ -2217,6 +2241,8 @@
       }
       // Returning from detail route remounts #/withdrawOrderList with default "Toàn bộ" filters
       portalFiltersDirty = false;
+      activeRechargeFilter = "all";
+      activeConfirmFilter = "all";
     }
     if (isOnWithdrawOrderListRoute() && !shouldYield()) {
       await waitForCondition(
@@ -2538,7 +2564,7 @@
         return { status: "failed" };
       }
 
-      if (!(await sleepInterruptible(160, shouldYield))) {
+      if (!(await sleepInterruptible(60, shouldYield))) {
         abortedBeforeConfirm = true;
         return { status: "aborted" };
       }
@@ -2552,7 +2578,7 @@
 
       const payBtn = findConfirmPaymentPrimaryButton(isUnaccepted);
       if (!payBtn) {
-        locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
+        locallyAttemptedFollowUpKeys.set(claimKey, Date.now() - (FOLLOWUP_COOLDOWN_MS - RETRY_SHORT_COOLDOWN_MS));
         void callApi("/api/bigo/auto-followup/log", "POST", {
           actionType,
           bigoId: card.bigoId,
@@ -2567,13 +2593,13 @@
         return { status: "failed" };
       }
 
-      payBtn.click();
+      dispatchRealClick(payBtn);
 
       // Wait for agreement confirmation dialog with checkbox + "Xác nhận"
       await waitForCondition(
         () => shouldYield() || Boolean(findPaymentConfirmModalElements()),
-        5000,
-        60
+        4000,
+        45
       );
       if (shouldYield()) {
         abortedBeforeConfirm = true;
@@ -2582,7 +2608,7 @@
 
       const modal = findPaymentConfirmModalElements();
       if (!modal) {
-        locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
+        locallyAttemptedFollowUpKeys.set(claimKey, Date.now() - (FOLLOWUP_COOLDOWN_MS - RETRY_SHORT_COOLDOWN_MS));
         void callApi("/api/bigo/auto-followup/log", "POST", {
           actionType,
           bigoId: card.bigoId,
@@ -2602,10 +2628,10 @@
         Boolean(modal.checkbox.checked || modal.checkbox.classList?.contains("checked"));
       if (!isCheckedNow()) {
         modal.checkbox.click();
-        const okCheck = await waitForCondition(() => shouldYield() || isCheckedNow(), 1200, 50);
+        const okCheck = await waitForCondition(() => shouldYield() || isCheckedNow(), 900, 40);
         if (!okCheck && !shouldYield() && modal.checkboxWrapper) {
-          modal.checkboxWrapper.click();
-          await waitForCondition(() => shouldYield() || isCheckedNow(), 1200, 50);
+          dispatchRealClick(modal.checkboxWrapper);
+          await waitForCondition(() => shouldYield() || isCheckedNow(), 900, 40);
         }
       }
       if (shouldYield()) {
@@ -2613,7 +2639,7 @@
         return { status: "aborted" };
       }
       if (!isCheckedNow()) {
-        locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
+        locallyAttemptedFollowUpKeys.set(claimKey, Date.now() - (FOLLOWUP_COOLDOWN_MS - RETRY_SHORT_COOLDOWN_MS));
         void callApi("/api/bigo/auto-followup/log", "POST", {
           actionType,
           bigoId: card.bigoId,
@@ -2628,41 +2654,47 @@
         return { status: "failed" };
       }
 
-      if (!(await sleepInterruptible(140, shouldYield))) {
+      if (!(await sleepInterruptible(60, shouldYield))) {
         abortedBeforeConfirm = true;
         return { status: "aborted" };
       }
 
-      modal.confirmBtn.click();
+      dispatchRealClick(modal.confirmBtn);
       confirmClicked = true;
-      serverClaimedFollowUpKeys.add(claimKey);
-      locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
 
       // Wait cleanly for confirmation modal to close (API request sent!)
-      await waitForCondition(
+      const modalClosed = await waitForCondition(
         () =>
           !findPaymentConfirmModalElements() ||
           !isOnWithdrawOrderDetailRoute() ||
           shouldYield(),
-        5000,
-        70
+        4500,
+        55
       );
-      await sleepInterruptible(350, shouldYield);
+      await sleepInterruptible(160, shouldYield);
 
-      // Return to #/withdrawOrderList FIRST so we can capture the freshly-flipped "Hóa đơn chưa được xác nhận" card
-      // (and always stay ready for incoming withdrawal bills!). If card isn't visible or we yielded to a new bill,
-      // backend still renders a crisp 2x card with real avatar & notifies the idol immediately 24/7!
+      // Return to #/withdrawOrderList FIRST so we can verify status flip & capture the freshly-flipped card!
       await returnToWithdrawOrderList(shouldYield).catch(() => undefined);
+      activeRechargeFilter = "all";
+      activeConfirmFilter = "all";
+      portalFiltersDirty = false;
 
       let screenshotBase64 = null;
       let cropRect = null;
+      let stillUnpaidOnList = false;
       if (isOnWithdrawOrderListRoute() && !shouldYield()) {
-        await sleepInterruptible(260, shouldYield);
-        const updatedCard = parseWithdrawCards().find(
-          (c) =>
-            c.portalOrderKey === card.portalOrderKey &&
-            isPortalStatusUnconfirmedText(c.portalStatus)
-        );
+        await sleepInterruptible(120, shouldYield);
+        const listAfter = parseWithdrawCards();
+        const cardAfter = listAfter.find((c) => c.portalOrderKey === card.portalOrderKey);
+        if (
+          cardAfter &&
+          (isPortalStatusUnpaidText(cardAfter.portalStatus) ||
+            isPortalStatusUnacceptedText(cardAfter.portalStatus))
+        ) {
+          stillUnpaidOnList = true;
+        }
+        const updatedCard =
+          cardAfter && isPortalStatusUnconfirmedText(cardAfter.portalStatus) ? cardAfter : null;
         if (updatedCard && !shouldYield()) {
           let tempCapturePrevTabId = null;
           host.style.display = "none";
@@ -2671,7 +2703,7 @@
               const actRes = await sendBg({ type: "ACTIVATE_BIGO_TAB_TEMP" });
               if (actRes?.ok && actRes.activated && actRes.previousTabId) {
                 tempCapturePrevTabId = actRes.previousTabId;
-                await sleepInterruptible(180, shouldYield);
+                await sleepInterruptible(140, shouldYield);
               }
             }
             if (!shouldYield()) {
@@ -2680,7 +2712,7 @@
               } catch {
                 updatedCard.cardEl.scrollIntoView(true);
               }
-              if (await sleepInterruptible(140, shouldYield)) {
+              if (await sleepInterruptible(90, shouldYield)) {
                 const rect = updatedCard.cardEl.getBoundingClientRect();
                 const dpr = window.devicePixelRatio || 1;
                 const capRes = await sendBg({ type: "CAPTURE_VISIBLE_BIGO_TAB" });
@@ -2705,7 +2737,30 @@
         }
       }
 
-      const logRes = await callApi("/api/bigo/auto-followup/log", "POST", {
+      // If Bigo rejected/ignored the click and the card is STILL unpaid/unaccepted, DO NOT lock it permanently!
+      if (!modalClosed || stillUnpaidOnList) {
+        locallyAttemptedFollowUpKeys.set(claimKey, Date.now() - (FOLLOWUP_COOLDOWN_MS - RETRY_SHORT_COOLDOWN_MS));
+        void sendBg({ type: "RELEASE_BIGO_FOLLOWUP_LOCK", portalOrderKey: claimKey });
+        void callApi("/api/bigo/auto-followup/log", "POST", {
+          actionType,
+          bigoId: card.bigoId,
+          usdAmount: card.usdAmount,
+          beansAmount: card.beansAmount,
+          orderTime: card.orderTime,
+          portalOrderKey: card.portalOrderKey,
+          portalNickname: card.nickname,
+          succeeded: false,
+          detail: `Bigo chưa đổi trạng thái sau khi bấm Xác nhận (${statusLabel}) — sẽ tự thử lại sau 3 phút`,
+        });
+        setStatus(`⚠️ Đơn ${card.bigoId} ($${card.usdAmount}) chưa kịp đổi trạng thái — sẽ tự thử lại!`, "warn");
+        return { status: "failed" };
+      }
+
+      serverClaimedFollowUpKeys.add(claimKey);
+      locallyAttemptedFollowUpKeys.set(claimKey, Date.now());
+
+      // Fire backend crop + immediate Zalo reminder asynchronously so UI loop immediately confirms the NEXT order!
+      void callApiWithRetry("/api/bigo/auto-followup/log", "POST", {
         actionType,
         bigoId: card.bigoId,
         usdAmount: card.usdAmount,
@@ -2719,11 +2774,8 @@
         succeeded: true,
       });
 
-      const notifiedNow = Boolean(logRes?.ok && logRes.data?.immediateReminder?.queued);
       setStatus(
-        notifiedNow
-          ? `✅ Đã xác nhận (${statusLabel}) & gửi nhắc idol xác nhận NGAY cho ${card.bigoId} ($${card.usdAmount})!`
-          : `✅ Đã tự bấm xác nhận (${statusLabel}) → Đồng ý → Xác nhận cho ${card.bigoId} ($${card.usdAmount})!`,
+        `✅ Đã xác nhận (${statusLabel}) & đẩy nhắc idol NGAY cho ${card.bigoId} ($${card.usdAmount})!`,
         "ok"
       );
       return { status: "confirmed" };
@@ -2763,9 +2815,10 @@
    * Re-queries DOM fresh after each order so Vue re-renders never cause stale element errors.
    */
   async function runOfficialReviewFollowUpPass({
-    maxPerPass = 5,
+    maxPerPass = 20,
     allowOfficialReview = true,
     allowConfirmUnpaid = true,
+    useNativeLiveFilters = false,
   } = {}) {
     if (officialReviewInFlight || unconfirmedSweepInFlight || verifyInFlight || orderQueue.length > 0) {
       return;
@@ -2777,6 +2830,46 @@
     const shouldYield = () => officialReviewAbort || orderQueue.length > 0 || verifyInFlight;
 
     try {
+      // Zero-F5 Fast Live Filter Check (every 20s!): queries Bigo's live server directly for
+      // "Không nhận đơn đặt" & "Chưa thanh toán" so brand-new orders are caught in seconds without waiting for F5!
+      if (useNativeLiveFilters && allowConfirmUnpaid && getPortalFilterTriggers().length >= 2) {
+        lastQuickFilterCheckAtMs = Date.now();
+        for (const mode of ["unaccepted", "unpaid"]) {
+          if (shouldYield() || !isOnWithdrawOrderListRoute()) break;
+          const statusMatcher =
+            mode === "unaccepted" ? isPortalStatusUnacceptedText : isPortalStatusUnpaidText;
+          const eligibilityFn =
+            mode === "unaccepted"
+              ? isCardEligibleForAutoConfirmUnaccepted
+              : isCardEligibleForAutoConfirmUnpaid;
+
+          const okFilter = await applyPortalStatusFilters({ recharge: mode, confirm: "all" }, shouldYield);
+          if (!okFilter || shouldYield()) break;
+
+          let confirmedInMode = 0;
+          while (confirmedInMode < maxPerPass && !shouldYield() && isOnWithdrawOrderListRoute()) {
+            if (activeRechargeFilter !== mode) {
+              const okRe = await applyPortalStatusFilters({ recharge: mode, confirm: "all" }, shouldYield);
+              if (!okRe || shouldYield()) break;
+            }
+            const nextCard = parseWithdrawCards().find(
+              (c) => statusMatcher(c.portalStatus) && eligibilityFn(c)
+            );
+            if (!nextCard) break;
+            const res = await performUnpaidConfirmOnCard(nextCard, shouldYield, mode);
+            if (res.status === "aborted" || shouldYield()) break;
+            confirmedInMode++;
+            if (res.status === "confirmed") {
+              if (!(await sleepInterruptible(100, shouldYield))) break;
+            }
+          }
+        }
+        // Reset filter cleanly back to "Toàn bộ" — which ALSO refreshes the live top list of "Chờ đánh giá chính thức"!
+        if (!shouldYield() && isOnWithdrawOrderListRoute()) {
+          await resetPortalFiltersToAll(shouldYield).catch(() => undefined);
+        }
+      }
+
       for (let i = 0; i < maxPerPass; i++) {
         if (shouldYield() || !isOnWithdrawOrderListRoute()) break;
         const cards = parseWithdrawCards();
@@ -2787,7 +2880,7 @@
           const res = await performUnpaidConfirmOnCard(nextUnpaid, shouldYield, "unpaid");
           if (res.status === "aborted" || shouldYield()) break;
           if (res.status === "confirmed") {
-            if (!(await sleepInterruptible(350, shouldYield))) break;
+            if (!(await sleepInterruptible(100, shouldYield))) break;
           }
           continue;
         }
@@ -2799,7 +2892,7 @@
           const res = await performUnpaidConfirmOnCard(nextUnaccepted, shouldYield, "unaccepted");
           if (res.status === "aborted" || shouldYield()) break;
           if (res.status === "confirmed") {
-            if (!(await sleepInterruptible(350, shouldYield))) break;
+            if (!(await sleepInterruptible(100, shouldYield))) break;
           }
           continue;
         }
@@ -2812,13 +2905,19 @@
         const res = await performOfficialReviewFollowUpOnCard(nextOfficial, shouldYield);
         if (res.status === "aborted" || shouldYield()) break;
         if (res.status === "confirmed") {
-          if (!(await sleepInterruptible(350, shouldYield))) break;
+          if (!(await sleepInterruptible(120, shouldYield))) break;
         }
       }
     } finally {
+      await closePortalFilterMenuIfOpen().catch(() => undefined);
       if (!isOnWithdrawOrderListRoute()) {
         await closeFollowUpConfirmModalIfOpen().catch(() => undefined);
         location.hash = "#/withdrawOrderList";
+        activeRechargeFilter = "all";
+        activeConfirmFilter = "all";
+        portalFiltersDirty = false;
+      } else if (!shouldYield() && (portalFiltersDirty || activeRechargeFilter !== "all" || activeConfirmFilter !== "all")) {
+        await resetPortalFiltersToAll(() => false).catch(() => undefined);
       }
       officialReviewInFlight = false;
     }
@@ -3033,7 +3132,7 @@
       const targetKeys = scrollRes.cards
         .filter((c) => eligibilityFn(c))
         .map((c) => c.portalOrderKey)
-        .slice(0, 12);
+        .slice(0, 30);
 
       for (const targetKey of targetKeys) {
         if (shouldYield()) return { aborted: true };
@@ -3041,8 +3140,8 @@
           const okM = await switchPortalToMonth(targetYear, targetMonth, shouldYield);
           if (!okM || shouldYield()) return { aborted: true };
         }
-        // After navigating back from detail page, Vue resets filters to "Toàn bộ" -> re-apply filter cleanly!
-        if (!portalFiltersDirty) {
+        // After navigating back from detail page, Vue resets filters to "Toàn bộ" -> re-apply filter in 1 click!
+        if (activeRechargeFilter !== filterName) {
           const okRe = await applyPortalStatusFilters({ recharge: filterName, confirm: "all" }, shouldYield);
           if (!okRe || shouldYield()) return { aborted: true };
         }
@@ -3547,9 +3646,10 @@
         return;
       }
 
-      // Priority 2 (Fast Idle): Handle actionable visible cards immediately (0 reload cost, yields <50ms to withdrawal bills!):
-      //  - "Chưa thanh toán" -> "Xác nhận thanh toán" -> tick "Tôi đã đọc và đồng ý" -> "Xác nhận"
-      //  - "Chờ đánh giá chính thức" (>= autoFollowUpSince) -> "Từ mình theo dõi" -> "Xác nhận"
+      // Priority 2 (Fast Idle):
+      //  - After 3s idle: handle ANY actionable visible cards immediately (0 reload cost, up to 20/pass, yields <50ms!)
+      //  - Every 20s (after 5s idle): zero-F5 live Bigo filter check for "Không nhận đơn đặt" & "Chưa thanh toán"
+      //    so brand-new orders are caught in seconds even on a static Vue DOM!
       if (
         (autoFollowUpEnabled || autoConfirmUnpaidEnabled) &&
         isOnWithdrawOrderListRoute() &&
@@ -3564,11 +3664,18 @@
                 isCardEligibleForAutoConfirmUnaccepted(c))) ||
             (autoFollowUpEnabled && isCardEligibleForAutoFollowUp(c))
         );
-        if (hasActionable) {
+        const quickFilterDue = Boolean(
+          autoConfirmUnpaidEnabled &&
+            Date.now() - lastQuickFilterCheckAtMs >= QUICK_FILTER_CHECK_INTERVAL_MS &&
+            Date.now() - lastVerifyActivityMs >= IDLE_BEFORE_QUICK_FILTER_MS &&
+            getPortalFilterTriggers().length >= 2
+        );
+        if (hasActionable || quickFilterDue) {
           void runOfficialReviewFollowUpPass({
-            maxPerPass: 5,
+            maxPerPass: 20,
             allowOfficialReview: autoFollowUpEnabled,
             allowConfirmUnpaid: autoConfirmUnpaidEnabled,
+            useNativeLiveFilters: quickFilterDue,
           });
           return;
         }
