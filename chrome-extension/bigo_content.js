@@ -9,7 +9,7 @@
  */
 
 (() => {
-  const SCRIPT_VERSION = "2.8.29";
+  const SCRIPT_VERSION = "2.8.30";
   const pageLoadedAtMs = Date.now();
   if (window.__zaloKcBigoVersion === SCRIPT_VERSION && chrome?.runtime?.id) return;
   if (typeof window.__zaloKcBigoCleanup === "function") {
@@ -1604,19 +1604,12 @@
     }
 
     if (!isOnWithdrawOrderListRoute()) {
-      const cancelModalBtn =
-        document.querySelector(".withdraw-follow-confirm .btns .btn.cancel") ||
-        document.querySelector(".withdraw-order-confirm .btns .btn.cancel") ||
-        document.querySelector(".mask-box .dialog-container .btns .btn.cancel");
-      if (cancelModalBtn) {
-        try {
-          cancelModalBtn.click();
-        } catch {
-          // ignore
-        }
-      }
+      await closeFollowUpConfirmModalIfOpen({ allowReloadFallback: false });
       location.hash = "#/withdrawOrderList";
       await waitForCondition(() => isOnWithdrawOrderListRoute(), 5000, 60);
+    }
+    if (hasVisibleConfirmModalOverlay()) {
+      await closeFollowUpConfirmModalIfOpen({ allowReloadFallback: false });
     }
 
     // Patient 10s wait for initial cards (or date picker header on day 1 of a brand-new month with 0 orders yet!)
@@ -2102,7 +2095,9 @@
         });
       const cancelBtn =
         dialog.querySelector(".btns .btn.cancel") ||
-        Array.from(dialog.querySelectorAll(".btn")).find((el) => {
+        dialog.querySelector(".btn.cancel, .cancel") ||
+        Array.from(dialog.querySelectorAll(".btn, a, button, span, div")).find((el) => {
+          if (el.children.length > 0) return false;
           const t = normalizeStatusText(el.textContent || "").trim();
           return t === "huy" || t === "cancel";
         });
@@ -2217,29 +2212,117 @@
     return null;
   }
 
-  async function closeFollowUpConfirmModalIfOpen() {
-    const cancelBtn =
-      document.querySelector(".withdraw-follow-confirm .btns .btn.cancel") ||
-      document.querySelector(".withdraw-order-confirm .btns .btn.cancel") ||
-      document.querySelector(".mask-box .dialog-container .btns .btn.cancel");
-    if (!cancelBtn) return;
+  let lastModalRecoverReloadMs = 0;
+
+  function isModalNodeVisible(el) {
+    if (!el) return false;
     try {
-      cancelBtn.click();
+      const cs = window.getComputedStyle(el);
+      if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) {
+        return false;
+      }
+      const r = el.getBoundingClientRect();
+      return r.width > 40 && r.height > 40;
     } catch {
-      // ignore
+      return false;
     }
-    await waitForCondition(
-      () =>
-        !document.querySelector(".withdraw-follow-confirm") &&
-        !document.querySelector(".withdraw-order-confirm") &&
-        !document.querySelector(".mask-box .dialog-container .btns .btn.cancel"),
-      1500,
-      50
+  }
+
+  function findVisibleConfirmModalContainers() {
+    const raw = Array.from(
+      document.querySelectorAll(
+        ".withdraw-order-confirm, .withdraw-follow-confirm, .mask-box .dialog-container > div, .mask-box .dialog-container"
+      )
+    );
+    return raw.filter((el) => {
+      if (!isModalNodeVisible(el)) return false;
+      if (el.closest("header.select-date, article.select-order-type, #zalokc-bigo-root")) {
+        return false;
+      }
+      const txt = normalizeStatusText(el.textContent || "");
+      return (
+        txt.includes("xac nhan thanh toan") ||
+        txt.includes("tu minh theo doi") ||
+        txt.includes("chinh sach khau tru") ||
+        txt.includes("dong y") ||
+        (txt.includes("xac nhan") && txt.includes("huy"))
+      );
+    });
+  }
+
+  function hasVisibleConfirmModalOverlay() {
+    return (
+      Boolean(findPaymentConfirmModalElements()) ||
+      Boolean(findFollowUpConfirmButton()) ||
+      findVisibleConfirmModalContainers().length > 0
     );
   }
 
+  function findVisibleConfirmModalCancelButton() {
+    const payModal = findPaymentConfirmModalElements();
+    if (payModal?.cancelBtn && isModalNodeVisible(payModal.cancelBtn)) {
+      return payModal.cancelBtn;
+    }
+    const containers = findVisibleConfirmModalContainers();
+    for (const box of containers) {
+      const bySel = box.querySelector(".btns .btn.cancel, .btn.cancel, .cancel");
+      if (bySel && isModalNodeVisible(bySel)) return bySel;
+      const byText = Array.from(box.querySelectorAll(".btn, a, button, span, div")).find((el) => {
+        if (el.children.length > 0 || !isModalNodeVisible(el)) return false;
+        const t = normalizeStatusText(el.textContent || "").trim();
+        return t === "huy" || t === "cancel";
+      });
+      if (byText) return byText;
+    }
+    return null;
+  }
+
+  async function closeFollowUpConfirmModalIfOpen({ allowReloadFallback = false } = {}) {
+    if (!hasVisibleConfirmModalOverlay()) return true;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const cancelBtn = findVisibleConfirmModalCancelButton();
+      if (!cancelBtn) break;
+      dispatchRealClick(cancelBtn);
+      try {
+        cancelBtn.click();
+      } catch {
+        // ignore
+      }
+      const closed = await waitForCondition(() => !hasVisibleConfirmModalOverlay(), 1200, 50);
+      if (closed) return true;
+    }
+    // Also try clicking the backdrop mask if cancel button didn't dismiss it
+    if (hasVisibleConfirmModalOverlay()) {
+      const mask = document.querySelector(".mask-box");
+      if (mask && isModalNodeVisible(mask)) {
+        try {
+          mask.click();
+        } catch {
+          // ignore
+        }
+        if (await waitForCondition(() => !hasVisibleConfirmModalOverlay(), 800, 50)) {
+          return true;
+        }
+      }
+    }
+    // Ironclad fallback: if a Vue global modal got orphaned on #/withdrawOrderList and refuses to close,
+    // cleanly reload the page once (25s anti-loop guard) so the tab NEVER stays stuck!
+    if (
+      allowReloadFallback &&
+      hasVisibleConfirmModalOverlay() &&
+      Date.now() - lastModalRecoverReloadMs > 25_000
+    ) {
+      lastModalRecoverReloadMs = Date.now();
+      setStatus("🔄 Phát hiện hộp thoại kẹt trên màn hình — tự tải lại Bigo để gỡ kẹt!", "warn");
+      await sleep(200);
+      window.location.reload();
+      return false;
+    }
+    return !hasVisibleConfirmModalOverlay();
+  }
+
   async function returnToWithdrawOrderList(shouldYield = () => false) {
-    await closeFollowUpConfirmModalIfOpen();
+    await closeFollowUpConfirmModalIfOpen({ allowReloadFallback: false });
     if (isOnWithdrawOrderDetailRoute()) {
       const backBtn = document.querySelector(".nav-bar .icon-back");
       if (backBtn) {
@@ -2266,6 +2349,10 @@
       portalFiltersDirty = false;
       activeRechargeFilter = "all";
       activeConfirmFilter = "all";
+    }
+    // Re-check AFTER navigating back: if Vue left a global modal floating over #/withdrawOrderList, dismiss it!
+    if (hasVisibleConfirmModalOverlay()) {
+      await closeFollowUpConfirmModalIfOpen({ allowReloadFallback: !shouldYield() });
     }
     if (isOnWithdrawOrderListRoute() && !shouldYield()) {
       await waitForCondition(
@@ -2713,15 +2800,27 @@
         return { status: "failed" };
       }
 
-      // Tick "Tôi đã đọc và đồng ý..." checkbox and strictly verify checked state!
+      // Tick "Tôi đã đọc và đồng ý..." checkbox safely WITHOUT ever clicking the cyan policy <a> link!
       const isCheckedNow = () =>
         Boolean(modal.checkbox.checked || modal.checkbox.classList?.contains("checked"));
       if (!isCheckedNow()) {
         modal.checkbox.click();
-        const okCheck = await waitForCondition(() => shouldYield() || isCheckedNow(), 900, 40);
-        if (!okCheck && !shouldYield() && modal.checkboxWrapper) {
-          dispatchRealClick(modal.checkboxWrapper);
-          await waitForCondition(() => shouldYield() || isCheckedNow(), 900, 40);
+        let okCheck = await waitForCondition(() => shouldYield() || isCheckedNow(), 600, 40);
+        if (!okCheck && !shouldYield()) {
+          // Try clicking the circle/label directly (never center of checkboxWrapper which hits the policy link!)
+          const safeTarget =
+            modal.dialog.querySelector('label[for="checkbox"]') ||
+            modal.checkbox.closest("label") ||
+            modal.checkbox;
+          dispatchRealClick(safeTarget);
+          okCheck = await waitForCondition(() => shouldYield() || isCheckedNow(), 600, 40);
+        }
+        if (!okCheck && !shouldYield() && modal.checkbox.tagName === "INPUT") {
+          // Native DOM fallback: toggle checked + fire Vue input/change events
+          modal.checkbox.checked = true;
+          modal.checkbox.dispatchEvent(new Event("input", { bubbles: true }));
+          modal.checkbox.dispatchEvent(new Event("change", { bubbles: true }));
+          await waitForCondition(() => shouldYield() || isCheckedNow(), 500, 40);
         }
       }
       if (shouldYield()) {
@@ -2729,7 +2828,9 @@
         return { status: "aborted" };
       }
       if (!isCheckedNow()) {
+        await closeFollowUpConfirmModalIfOpen({ allowReloadFallback: false });
         locallyAttemptedFollowUpKeys.set(claimKey, Date.now() - (FOLLOWUP_COOLDOWN_MS - RETRY_SHORT_COOLDOWN_MS));
+        void sendBg({ type: "RELEASE_BIGO_FOLLOWUP_LOCK", portalOrderKey: claimKey });
         void callApi("/api/bigo/auto-followup/log", "POST", {
           actionType,
           bigoId: card.bigoId,
@@ -3706,7 +3807,13 @@
         detailRouteIdleSinceMs = 0;
       }
 
-      // Watchdog 2: NEVER allow bigo.tv to stay stuck on a previous/partial month (e.g. November or 12.01~12.01)!
+      // Watchdog 2: NEVER allow bigo.tv to stay stuck on an orphaned confirmation modal (e.g. "Xác nhận thanh toán?" floating over #/withdrawOrderList)!
+      if (isOnWithdrawOrderListRoute() && hasVisibleConfirmModalOverlay()) {
+        await closeFollowUpConfirmModalIfOpen({ allowReloadFallback: true }).catch(() => undefined);
+        return;
+      }
+
+      // Watchdog 3: NEVER allow bigo.tv to stay stuck on a previous/partial month (e.g. November or 12.01~12.01)!
       // Whenever idle on #/withdrawOrderList, auto-snap straight back to the full current month!
       if (isOnWithdrawOrderListRoute() && !location.hash.toLowerCase().includes("#/login")) {
         const curMonthNow = getCurrentCalendarMonth();
