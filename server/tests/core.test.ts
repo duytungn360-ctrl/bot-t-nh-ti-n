@@ -7263,10 +7263,10 @@ test("unmapped auto-confirmed orders never poison hasForceRequests and current-m
     db.db
       .prepare(
         `INSERT INTO bigo_unconfirmed_reminders (
-          portal_order_key, group_id, zalo_group_id, group_name, bigo_id,
+          portal_order_key, bigo_order_id, group_id, zalo_group_id, group_name, bigo_id,
           beans_amount, usd_amount, order_time, portal_status, status,
           first_seen_at, last_seen_at, reminder_count, updated_at
-        ) VALUES (?, ?, ?, ?, 'CurMonthIdol', 21000, 100, ?, 'Hóa đơn chưa được xác nhận', 'tracking', ?, ?, 0, ?)`
+        ) VALUES (?, 'ord-cur-force-1', ?, ?, ?, 'CurMonthIdol', 21000, 100, ?, 'Hóa đơn chưa được xác nhận', 'tracking', ?, ?, 0, ?)`
       )
       .run(curKey, activeGroup.id, activeGroup.zaloGroupId, activeGroup.name, curOrderTime, nowDate.toISOString(), nowDate.toISOString(), nowDate.toISOString());
 
@@ -7281,10 +7281,10 @@ test("unmapped auto-confirmed orders never poison hasForceRequests and current-m
     db.db
       .prepare(
         `INSERT INTO bigo_unconfirmed_reminders (
-          portal_order_key, group_id, zalo_group_id, group_name, bigo_id,
+          portal_order_key, bigo_order_id, group_id, zalo_group_id, group_name, bigo_id,
           beans_amount, usd_amount, order_time, portal_status, status,
           first_seen_at, last_seen_at, reminder_count, updated_at
-        ) VALUES (?, ?, ?, ?, 'PrevMonthIdol', 15750, 75, ?, 'Hóa đơn chưa được xác nhận', 'tracking', ?, ?, 0, ?)`
+        ) VALUES (?, 'ord-prev-force-1', ?, ?, ?, 'PrevMonthIdol', 15750, 75, ?, 'Hóa đơn chưa được xác nhận', 'tracking', ?, ?, 0, ?)`
       )
       .run(prevKey, activeGroup.id, activeGroup.zaloGroupId, activeGroup.name, prevOrderTime, nowDate.toISOString(), nowDate.toISOString(), nowDate.toISOString());
 
@@ -7381,5 +7381,145 @@ test("Bigo portal verification strictly enforces exact USD match on server befor
     assert.equal(ledger.getCurrentBalance(group.id), 220 * 25000);
   } finally {
     db.close();
+  }
+});
+
+test("Strict per-order group isolation: switching CTVs between months or same-day orders NEVER sends reminders to the wrong group", async () => {
+  const tempUploads = fs.mkdtempSync(path.join(os.tmpdir(), "zalokc-cross-ctv-"));
+  const db = new AppDatabase(":memory:");
+  const config = new ConfigService(db);
+  const ledger = new LedgerService(db);
+  const bigo = new BigoService(db, ledger, config);
+
+  try {
+    const ctvA = ledger.upsertGroup({ zaloGroupId: "z-ctv-a", name: "CTV A 💎", isActive: true });
+    const ctvB = ledger.upsertGroup({ zaloGroupId: "z-ctv-b", name: "CTV B 💎", isActive: true });
+    ledger.updateGroup(ctvA.id, { beanRate: 25000 });
+    ledger.updateGroup(ctvB.id, { beanRate: 25000 });
+    const grpA = ledger.getGroupById(ctvA.id)!;
+    const grpB = ledger.getGroupById(ctvB.id)!;
+
+    const createAndVerify = (grp: typeof grpA, usd: number, orderTime: string, hash: string) => {
+      const o = bigo.createOrderFromBill({
+        group: grp,
+        senderZaloId: "u-ctv",
+        senderName: grp.name,
+        parsedAI: {
+          documentType: "bigo_bean_withdraw",
+          isTransferBill: false,
+          transferStatus: "success",
+          amount: null,
+          currency: "USD",
+          bankName: "MB Bank",
+          senderName: null,
+          senderAccount: null,
+          receiverName: "Idol",
+          receiverAccount: "123456",
+          receiverBank: "MB Bank",
+          transactionCode: null,
+          transferTime: orderTime,
+          memo: null,
+          bigoId: "SwitchIdol88",
+          beansAmount: usd * 210,
+          usdAmount: usd,
+          bigoResellerName: "HỒ LY",
+          bigoOrderStatus: "under_review",
+          confidence: 0.99,
+          reasoning: "Bigo bill",
+        },
+        imagePath: null,
+        imageHash: hash,
+      });
+      return bigo.submitVerificationResult(o.id, {
+        verified: true,
+        bigoId: "SwitchIdol88",
+        usdAmount: usd,
+        beansAmount: usd * 210,
+        orderTime,
+        portalStatus: "Chưa thanh toán",
+      }).order;
+    };
+
+    // 1. Month 1 (Nov): SwitchIdol88 withdrew $100 ONLY via CTV A (100% historical history belongs to CTV A!)
+    createAndVerify(grpA, 100, "2026-11-20 14:00:00", "h-nov-a");
+
+    // 2. Month 2 (Dec): SwitchIdol88 switches to CTV B and places a new $200 order on Bigo BEFORE bill is sent to CTV B.
+    //    MUST NOT guess CTV A from historical Bigo ID!
+    const immBeforeBill = await bigo.enqueueImmediateUnconfirmedAfterPaymentConfirm({
+      uploadsDir: tempUploads,
+      bigoId: "SwitchIdol88",
+      usdAmount: 200,
+      beansAmount: 42000,
+      orderTime: "2026-12-05 10:00:00",
+      portalOrderKey: "switchidol88|200.00|2026-12-05 10:00:00",
+    });
+    assert.equal(immBeforeBill.queued, false);
+    assert.equal(immBeforeBill.reason, "awaiting_zalo_bill");
+
+    const syncBeforeBill = bigo.syncUnconfirmedSnapshot({
+      unconfirmed: [
+        {
+          bigoId: "SwitchIdol88",
+          usdAmount: 200,
+          beansAmount: 42000,
+          orderTime: "2026-12-05 10:00:00",
+          portalStatus: "Hóa đơn chưa được xác nhận",
+        },
+      ],
+      fullScan: false,
+      now: new Date("2026-12-05T10:05:00+07:00"),
+    });
+    assert.deepEqual(syncBeforeBill.dueKeys, []);
+
+    // 3. Same-day same-USD cross-CTV isolation:
+    //    $100 order at 10:30 sent in CTV A; brand-new $100 order at 15:00 on Bigo (belonging to CTV B, bill not sent yet).
+    //    The 15:00 card MUST NOT hijack CTV A's 10:30 order!
+    createAndVerify(grpA, 100, "2026-12-05 10:30:00", "h-dec-a-1030");
+    const syncCrossSameDay = bigo.syncUnconfirmedSnapshot({
+      unconfirmed: [
+        {
+          bigoId: "SwitchIdol88",
+          usdAmount: 100,
+          beansAmount: 21000,
+          orderTime: "2026-12-05 15:00:00",
+          portalStatus: "Hóa đơn chưa được xác nhận",
+        },
+      ],
+      fullScan: false,
+      now: new Date("2026-12-05T15:05:00+07:00"),
+    });
+    assert.deepEqual(syncCrossSameDay.dueKeys, []);
+
+    // 4. Now CTV B sends & verifies the exact $200 bill (10:00:00) -> deferred reminder goes ONLY to CTV B!
+    const decBOrder = createAndVerify(grpB, 200, "2026-12-05 10:00:00", "h-dec-b-200");
+    const deferredB = await bigo.triggerDeferredImmediateUnconfirmedForApprovedOrder(decBOrder, tempUploads);
+    assert.equal(deferredB.queued, true);
+    const queuedItem = bigo.getNextPendingUnconfirmedQueueItem();
+    assert.ok(queuedItem);
+    assert.equal(queuedItem!.groupId, grpB.id);
+    assert.equal(queuedItem!.zaloGroupId, grpB.zaloGroupId);
+
+    // 5. Legacy Tier-4 guessed row (bigo_order_id IS NULL + group_id = CTV A) self-heals on BigoService startup!
+    db.db
+      .prepare(
+        `INSERT INTO bigo_unconfirmed_reminders (
+          portal_order_key, bigo_order_id, group_id, zalo_group_id, group_name,
+          bigo_id, beans_amount, usd_amount, order_time, portal_status, status,
+          first_seen_at, last_seen_at, reminder_count, updated_at
+        ) VALUES ('switchidol88|333.00|2026-12-05 11:00:00', NULL, ?, ?, ?, 'SwitchIdol88', 69930, 333, '2026-12-05 11:00:00', 'Hóa đơn chưa được xác nhận', 'tracking', ?, ?, 0, ?)`
+      )
+      .run(grpA.id, grpA.zaloGroupId, grpA.name, new Date().toISOString(), new Date().toISOString(), new Date().toISOString());
+
+    // Constructing a fresh BigoService (like VPS restart) auto-unlinks legacy guessed rows!
+    const restartedBigo = new BigoService(db, ledger, config);
+    const healedRow = db.db
+      .prepare("SELECT group_id, zalo_group_id FROM bigo_unconfirmed_reminders WHERE portal_order_key = ?")
+      .get("switchidol88|333.00|2026-12-05 11:00:00") as { group_id: string | null; zalo_group_id: string | null };
+    assert.equal(healedRow.group_id, null);
+    assert.equal(healedRow.zalo_group_id, null);
+    assert.equal(restartedBigo.listUnconfirmedReminders({ status: ["tracking"] }).some((r) => r.portalOrderKey === "switchidol88|333.00|2026-12-05 11:00:00" && r.groupId !== null), false);
+  } finally {
+    db.close();
+    fs.rmSync(tempUploads, { recursive: true, force: true });
   }
 });

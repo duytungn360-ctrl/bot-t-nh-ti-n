@@ -187,7 +187,31 @@ export class BigoService {
     private readonly ledger: LedgerService,
     private readonly config: ConfigService
   ) {
+    this.clearHistoricalGuessedUnconfirmedMappings();
     this.pruneUnactionableForceReminders();
+  }
+
+  /**
+   * Safety hygiene: unlink any legacy tracking rows that were mapped only by old historical Bigo ID guessing
+   * (bigo_order_id IS NULL) so an idol switching CTVs can NEVER receive a reminder in an old CTV's group!
+   */
+  private clearHistoricalGuessedUnconfirmedMappings(): void {
+    try {
+      const res = this.db
+        .prepare(
+          `UPDATE bigo_unconfirmed_reminders
+           SET group_id = NULL, zalo_group_id = NULL, group_name = NULL, force_remind_requested_at = NULL
+           WHERE status IN ('tracking', 'maxed_out')
+             AND (bigo_order_id IS NULL OR TRIM(bigo_order_id) = '')
+             AND (group_id IS NOT NULL OR zalo_group_id IS NOT NULL)`
+        )
+        .run();
+      if (Number(res.changes ?? 0) > 0) {
+        this.prunePendingQueueForClosedOrders();
+      }
+    } catch {
+      // ignore if table hasn't been migrated in minimal test harnesses
+    }
   }
 
   private pruneUnactionableForceReminders(nowMs = Date.now()): void {
@@ -1965,6 +1989,8 @@ export class BigoService {
          INNER JOIN groups g ON g.id = r.group_id AND g.is_active = 1
          WHERE r.status = 'tracking'
            AND r.force_remind_requested_at IS NOT NULL
+           AND r.bigo_order_id IS NOT NULL
+           AND TRIM(r.bigo_order_id) != ''
            AND r.group_id IS NOT NULL
            AND TRIM(r.group_id) != ''
            AND r.zalo_group_id IS NOT NULL
@@ -2101,8 +2127,8 @@ export class BigoService {
       .prepare("SELECT * FROM bigo_unconfirmed_reminders WHERE portal_order_key = ? LIMIT 1")
       .get(key) as Record<string, unknown> | undefined;
     if (!existing) return null;
-    if (!existing.group_id || !existing.zalo_group_id) {
-      throw new Error("Đơn này chưa khớp được nhóm Zalo nào trong sổ nên không thể tự nhắc.");
+    if (!existing.bigo_order_id || !existing.group_id || !existing.zalo_group_id) {
+      throw new Error("Đơn này chưa khớp với bill rút đậu nào đã gửi trong nhóm Zalo nên không thể tự nhắc.");
     }
     const now = new Date().toISOString();
     this.db
@@ -2162,15 +2188,15 @@ export class BigoService {
 
   private prunePendingQueueForClosedOrders(): void {
     const pendingRows = this.db
-      .prepare("SELECT id, portal_order_keys_json FROM bigo_unconfirmed_queue WHERE status = 'pending'")
-      .all() as Array<{ id: string; portal_order_keys_json: string }>;
+      .prepare("SELECT id, group_id, portal_order_keys_json FROM bigo_unconfirmed_queue WHERE status = 'pending'")
+      .all() as Array<{ id: string; group_id: string; portal_order_keys_json: string }>;
     if (pendingRows.length === 0) return;
 
     const checkStmt = this.db.prepare(
-      "SELECT status FROM bigo_unconfirmed_reminders WHERE portal_order_key = ? LIMIT 1"
+      "SELECT status, group_id, bigo_order_id FROM bigo_unconfirmed_reminders WHERE portal_order_key = ? LIMIT 1"
     );
     const cancelStmt = this.db.prepare(
-      "UPDATE bigo_unconfirmed_queue SET status = 'cancelled', last_error = 'Đơn đã được xác nhận trước khi gửi' WHERE id = ?"
+      "UPDATE bigo_unconfirmed_queue SET status = 'cancelled', last_error = 'Đơn đã hoàn tất hoặc chưa khớp đúng bill của nhóm' WHERE id = ?"
     );
     for (const row of pendingRows) {
       let keys: string[] = [];
@@ -2179,24 +2205,38 @@ export class BigoService {
       } catch {
         keys = [];
       }
-      const anyStillTracking = keys.some((k) => {
-        const r = checkStmt.get(k) as { status: string } | undefined;
-        return r?.status === "tracking";
+      const anyStillValidForGroup = keys.some((k) => {
+        const r = checkStmt.get(k) as
+          | { status: string; group_id: string | null; bigo_order_id: string | null }
+          | undefined;
+        return Boolean(
+          r &&
+            r.status === "tracking" &&
+            r.bigo_order_id &&
+            r.group_id &&
+            r.group_id === row.group_id
+        );
       });
-      if (!anyStillTracking) {
+      if (!anyStillValidForGroup) {
         cancelStmt.run(row.id);
       }
     }
   }
 
+  /**
+   * STRICT PER-ORDER GROUP MATCHING (Zero Cross-CTV Leak):
+   * Idols frequently switch CTVs between months or even on the same day.
+   * Therefore NEVER guess a Zalo group from historical Bigo ID alone — ONLY bind an unconfirmed
+   * portal card to the EXACT group where THAT SPECIFIC withdrawal order's bill was sent & approved!
+   */
   private findApprovedWithdrawMatchForCard(card: {
     bigoId: string;
     usdAmount: number;
     beansAmount: number;
     orderTime?: string | null;
     portalOrderKey: string;
-  }): { id: string | null; group_id: string; verified_at: string | null } | null {
-    // Tier 1: Exact portal_order_key match
+  }): { id: string; group_id: string; verified_at: string | null } | null {
+    // Tier 1: Exact portal_order_key match (100% deterministic — exact order verified in that exact group!)
     const byKey = this.db
       .prepare(
         "SELECT id, group_id, verified_at FROM bigo_withdraw_orders WHERE portal_order_key = ? AND status = 'approved' LIMIT 1"
@@ -2209,24 +2249,34 @@ export class BigoService {
     const cleanBigoId = card.bigoId.trim();
     const candidates = this.db
       .prepare(
-        `SELECT id, group_id, order_time, verified_at, created_at FROM bigo_withdraw_orders
+        `SELECT id, group_id, order_time, portal_order_key, verified_at, created_at FROM bigo_withdraw_orders
          WHERE status = 'approved'
            AND LOWER(bigo_id) = LOWER(?)
            AND ABS(usd_amount - ?) < 0.01
          ORDER BY created_at DESC
-         LIMIT 15`
+         LIMIT 20`
       )
       .all(cleanBigoId, card.usdAmount) as Array<{
       id: string;
       group_id: string;
       order_time: string | null;
+      portal_order_key: string | null;
       verified_at: string | null;
       created_at: string;
     }>;
 
-    // Tier 2: Exact second or exact minute order_time match
+    // A synthetic key ("|beans:" or "|manual:") comes from manual approval of a cropped timestamp-less bill.
+    // Any real timestamp-bound portal_order_key that differs from card.portalOrderKey belongs to a DIFFERENT order!
+    const isSyntheticPortalKey = (key: string | null | undefined): boolean =>
+      !key || key.includes("|beans:") || key.includes("|manual:");
+
+    const unboundCandidates = candidates.filter(
+      (c) => isSyntheticPortalKey(c.portal_order_key) || c.portal_order_key === card.portalOrderKey
+    );
+
+    // Tier 2: Exact second or exact minute order_time match for THIS specific withdrawal order
     if (card.orderTime?.trim()) {
-      const byMinute = candidates.find(
+      const byMinute = unboundCandidates.find(
         (c) =>
           isOrderTimeMatching(card.orderTime, c.order_time, "exact") ||
           isOrderTimeMatching(card.orderTime, c.order_time, "minute")
@@ -2236,18 +2286,28 @@ export class BigoService {
       }
     }
 
-    // Tier 3: Timezone-offset / manual-approval safe match (±72h around card time, ONLY if unique single group!)
-    if (candidates.length > 0) {
+    // Tier 3: ONLY for manually-approved cropped bills that had NO order_time (and only a synthetic/null portal key)!
+    // Must not already be linked to another portal card, must be within ±72h, and must belong to ONE unique group.
+    const croppedManualCandidates = unboundCandidates.filter(
+      (c) => isSyntheticPortalKey(c.portal_order_key) && (!c.order_time || !c.order_time.trim())
+    );
+    if (croppedManualCandidates.length > 0) {
+      const claimedRows = this.db
+        .prepare(
+          `SELECT bigo_order_id FROM bigo_unconfirmed_reminders
+           WHERE bigo_order_id IS NOT NULL
+             AND portal_order_key != ?`
+        )
+        .all(card.portalOrderKey) as Array<{ bigo_order_id: string }>;
+      const alreadyClaimedOrderIds = new Set(claimedRows.map((r) => r.bigo_order_id));
+
       const cardMs = parsePortalOrderTimeMs(card.orderTime);
-      const nearMatches =
-        cardMs !== null
-          ? candidates.filter((c) => {
-              const refMs =
-                parsePortalOrderTimeMs(c.order_time) ??
-                Date.parse(c.verified_at || c.created_at);
-              return Number.isFinite(refMs) && Math.abs(cardMs - refMs) <= 72 * 60 * 60_000;
-            })
-          : candidates;
+      const nearMatches = croppedManualCandidates.filter((c) => {
+        if (alreadyClaimedOrderIds.has(c.id)) return false;
+        if (cardMs === null) return true;
+        const refMs = Date.parse(c.verified_at || c.created_at);
+        return Number.isFinite(refMs) && Math.abs(cardMs - refMs) <= 72 * 60 * 60_000;
+      });
       const uniqueGroups = Array.from(new Set(nearMatches.map((c) => c.group_id)));
       if (uniqueGroups.length === 1 && nearMatches[0]) {
         return {
@@ -2258,23 +2318,8 @@ export class BigoService {
       }
     }
 
-    // Tier 4: Unique historical active group fallback for this exact Bigo ID (0% wrong-group risk:
-    // ONLY matches when 100% of this Bigo ID's approved withdrawals belong to ONE single active group!)
-    const uniqueHistGroups = this.db
-      .prepare(
-        `SELECT DISTINCT o.group_id
-         FROM bigo_withdraw_orders o
-         JOIN groups g ON g.id = o.group_id
-         WHERE o.status = 'approved'
-           AND g.is_active = 1
-           AND LOWER(o.bigo_id) = LOWER(?)
-         LIMIT 2`
-      )
-      .all(cleanBigoId) as Array<{ group_id: string }>;
-    if (uniqueHistGroups.length === 1 && uniqueHistGroups[0]?.group_id) {
-      return { id: null, group_id: uniqueHistGroups[0].group_id, verified_at: null };
-    }
-
+    // NEVER fall back to historical group by Bigo ID alone — avoids sending reminders to an old CTV group
+    // when an idol switches to a different CTV!
     return null;
   }
 
@@ -2344,14 +2389,17 @@ export class BigoService {
         .get(portalOrderKey) as Record<string, unknown> | undefined;
 
       if (existing) {
-        // Re-link group if previously unmatched and now matched, keep first_seen_at & reminder_count intact!
-        const nextGroupId = matchedGroup?.id ?? (existing.group_id ? String(existing.group_id) : null);
+        // Strict per-order ownership: ONLY keep an existing group link if it is backed by a REAL bigo_order_id!
+        // Never retain a stale legacy historical-guess group link when bigo_order_id is missing.
+        const existingVerifiedOrderId = existing.bigo_order_id ? String(existing.bigo_order_id).trim() : null;
+        const nextOrderId = matchedOrder?.id ?? existingVerifiedOrderId;
+        const nextGroupId = matchedGroup?.id ?? (existingVerifiedOrderId && existing.group_id ? String(existing.group_id) : null);
         const nextZaloGroupId =
-          matchedGroup?.zaloGroupId ?? (existing.zalo_group_id ? String(existing.zalo_group_id) : null);
+          matchedGroup?.zaloGroupId ??
+          (existingVerifiedOrderId && existing.zalo_group_id ? String(existing.zalo_group_id) : null);
         const nextGroupName =
-          matchedGroup?.name ?? (existing.group_name ? String(existing.group_name) : null);
-        const nextOrderId =
-          matchedOrder?.id ?? (existing.bigo_order_id ? String(existing.bigo_order_id) : null);
+          matchedGroup?.name ??
+          (existingVerifiedOrderId && existing.group_name ? String(existing.group_name) : null);
         this.db
           .prepare(
             `UPDATE bigo_unconfirmed_reminders
@@ -2479,9 +2527,10 @@ export class BigoService {
       if (!seenUnconfirmedKeys.has(key)) continue;
       if (alreadyQueuedKeys.has(key)) continue;
 
+      const bigoOrderId = row.bigo_order_id ? String(row.bigo_order_id).trim() : null;
       const groupId = row.group_id ? String(row.group_id) : null;
       const zaloGroupId = row.zalo_group_id ? String(row.zalo_group_id) : null;
-      if (!groupId || !zaloGroupId) continue;
+      if (!bigoOrderId || !groupId || !zaloGroupId) continue;
       if (alreadyQueuedGroups.has(groupId)) continue;
 
       const group = groupMap.get(groupId);
@@ -2597,7 +2646,7 @@ export class BigoService {
         .get(key) as Record<string, unknown> | undefined;
       if (!row || String(row.status) !== "tracking") continue;
       const reminder = this.mapUnconfirmedRow(row);
-      if (!reminder.groupId || !reminder.zaloGroupId) continue;
+      if (!reminder.bigoOrderId || !reminder.groupId || !reminder.zaloGroupId) continue;
 
       const bucket = byGroup.get(reminder.groupId) ?? {
         groupId: reminder.groupId,
@@ -2775,14 +2824,17 @@ export class BigoService {
       if (remCount >= 1) {
         return { queued: false, reason: "already_reminded", portalOrderKey, queuedGroupsCount: 0, queuedOrdersCount: 0 };
       }
-      const nextGroupId = matchedGroup?.id ?? (existing.group_id ? String(existing.group_id) : null);
+      const existingVerifiedOrderId = existing.bigo_order_id ? String(existing.bigo_order_id).trim() : null;
+      const nextOrderId = matchedOrder?.id ?? existingVerifiedOrderId;
+      const nextGroupId =
+        matchedGroup?.id ?? (existingVerifiedOrderId && existing.group_id ? String(existing.group_id) : null);
       const nextZaloGroupId =
-        matchedGroup?.zaloGroupId ?? (existing.zalo_group_id ? String(existing.zalo_group_id) : null);
+        matchedGroup?.zaloGroupId ??
+        (existingVerifiedOrderId && existing.zalo_group_id ? String(existing.zalo_group_id) : null);
       const nextGroupName =
-        matchedGroup?.name ?? (existing.group_name ? String(existing.group_name) : null);
-      const nextOrderId =
-        matchedOrder?.id ?? (existing.bigo_order_id ? String(existing.bigo_order_id) : null);
-      const canForceNow = Boolean(nextGroupId && nextZaloGroupId);
+        matchedGroup?.name ??
+        (existingVerifiedOrderId && existing.group_name ? String(existing.group_name) : null);
+      const canForceNow = Boolean(nextOrderId && nextGroupId && nextZaloGroupId);
       this.db
         .prepare(
           `UPDATE bigo_unconfirmed_reminders
@@ -2925,7 +2977,7 @@ export class BigoService {
       : undefined;
 
     if (!row) {
-      row = this.db
+      const unmappedCandidates = this.db
         .prepare(
           `SELECT * FROM bigo_unconfirmed_reminders
            WHERE status = 'tracking'
@@ -2934,9 +2986,30 @@ export class BigoService {
              AND LOWER(bigo_id) = LOWER(?)
              AND ABS(usd_amount - ?) < 0.01
            ORDER BY last_seen_at DESC
-           LIMIT 1`
+           LIMIT 10`
         )
-        .get(order.bigoId.trim(), order.usdAmount) as Record<string, unknown> | undefined;
+        .all(order.bigoId.trim(), order.usdAmount) as Record<string, unknown>[];
+
+      if (order.orderTime?.trim()) {
+        // Strict per-order match: when the approved bill has an explicit order_time, ONLY match the
+        // unmapped Bigo card with that exact second/minute timestamp (never cross-match a different order!).
+        row = unmappedCandidates.find(
+          (r) =>
+            isOrderTimeMatching(order.orderTime, r.order_time ? String(r.order_time) : null, "exact") ||
+            isOrderTimeMatching(order.orderTime, r.order_time ? String(r.order_time) : null, "minute")
+        );
+      } else if (unmappedCandidates.length > 0) {
+        // Cropped manually-approved bill with no timestamp: ONLY match if unique within ±72h!
+        const orderRefMs = Date.parse(order.verifiedAt || order.createdAt);
+        const near = unmappedCandidates.filter((r) => {
+          const cardMs = parsePortalOrderTimeMs(r.order_time ? String(r.order_time) : null);
+          if (cardMs === null || !Number.isFinite(orderRefMs)) return true;
+          return Math.abs(cardMs - orderRefMs) <= 72 * 60 * 60_000;
+        });
+        if (near.length === 1) {
+          row = near[0];
+        }
+      }
     }
     if (!row) return { queued: false, queuedGroupsCount: 0 };
 
